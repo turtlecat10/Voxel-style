@@ -5,16 +5,27 @@ use winit::window::Window;
 use crate::camera::Camera;
 use crate::voxel::VoxelVertex;
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod,  bytemuck::Zeroable)]
+struct OverlayUniform {
+    screen_size: [f32; 2],
+    paused: u32,
+    _pad: u32,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     render_pipeline: wgpu::RenderPipeline,
+    overlay_pipeline: wgpu::RenderPipeline,
     depth_view: wgpu::TextureView,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
     texture_bind_group: wgpu::BindGroup,
+    overlay_buffer: wgpu::Buffer,
+    overlay_bind_group: wgpu::BindGroup,
     vertex_buffer:wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     num_indices: u32,
@@ -138,6 +149,8 @@ impl Renderer {
             cache: None,
         });
 
+        let (overlay_buffer, overlay_bind_group, overlay_pipeline) = Self::create_overlay(&device, &queue, &config);
+
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Vertex Buffer"),
             contents: bytemuck::cast_slice(vertices),
@@ -156,10 +169,13 @@ impl Renderer {
             queue,
             config,
             render_pipeline,
+            overlay_pipeline,
             depth_view,
             camera_buffer,
             camera_bind_group,
             texture_bind_group,
+            overlay_buffer,
+            overlay_bind_group,
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
@@ -172,6 +188,12 @@ impl Renderer {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
             self.depth_view = Self::create_depth_texture(&self.device, &self.config);
+            let uniform = OverlayUniform {
+                screen_size: [width as f32, height as f32],
+                paused: 0,
+                _pad: 0,
+            };
+            self.queue.write_buffer(&self.overlay_buffer, 0, bytemuck::bytes_of(&uniform));
         }
     }
 
@@ -180,7 +202,14 @@ impl Renderer {
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&view_proj));
     }
 
-    pub fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
+    pub fn render(&mut self, paused: bool) -> Result<(), wgpu::SurfaceError> {
+        let uniform = OverlayUniform {
+            screen_size: [self.config.width as f32, self.config.height as f32],
+            paused: u32::from(paused),
+            _pad: 0,
+        };
+        self.queue.write_buffer(&self.overlay_buffer, 0, bytemuck::bytes_of(&uniform));
+
         let output = self.surface.get_current_texture()?;
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -221,9 +250,110 @@ impl Renderer {
             render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
         }
 
+        if paused {
+            let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Pause Overlay Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            overlay_pass.set_pipeline(&self.overlay_pipeline);
+            overlay_pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+            overlay_pass.draw(0..3, 0..1);
+        }
+
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
         Ok(())
+    }
+
+    fn create_overlay(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> (wgpu::Buffer, wgpu::BindGroup, wgpu::RenderPipeline) {
+        let uniform = OverlayUniform {
+            screen_size: [config.width as f32, config.height as f32],
+            paused: 0,
+            _pad: 0,
+        };
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Overlay Uniform Buffer"),
+            contents: bytemuck::bytes_of(&uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+            label: Some("Overlay_bind_group_layout"),
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+            label: Some("overlay_bind_group"),
+        });
+
+        let shader = device.create_shader_module(wgpu::include_wgsl!("overlay.wgsl"));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Overlay Pipeline Layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Pause Overlay Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        (buffer, bind_group, pipeline)
     }
 
     fn create_depth_texture( device: &wgpu::Device, config: &wgpu::SurfaceConfiguration,) -> wgpu::TextureView {

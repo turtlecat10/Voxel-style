@@ -12,6 +12,12 @@ pub enum BlockType {
     Stone = 3,
 }
 
+impl BlockType {
+    pub fn is_solid(self) -> bool {
+        !matches!(self, BlockType::Air)
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct VoxelVertex {
@@ -51,5 +57,27 @@ impl Chunk {
             }
         }
         Self { blocks }
+    }
+
+    pub fn is_solid_at(&self, x: i32, y: i32, z: i32) -> bool {
+        if x < 0 || y < 0 || z < 0 {
+            return false;
+        }
+        let (ux, uy, uz) = (x as usize, y as usize, z as usize);
+        if ux >= CHUNK_SIZE || uy >= CHUNK_SIZE || uz >= CHUNK_SIZE {
+            return false;
+        }
+        self.blocks[ux][uy][uz].is_solid()
+    }
+
+    pub fn find_spawn_pos(&self) -> glam::Vec3 {
+        let x = CHUNK_SIZE / 2;
+        let z = CHUNK_SIZE / 2;
+        for y in (0..CHUNK_SIZE).rev() {
+            if self.blocks[x][y][z].is_solid() {
+                return glam::Vec3::new(x as f32 + 0.5, (y + 1) as f32 + 0.01, z as f32 + 0.5);
+            }
+        }
+        glam::Vec3::new(8.0, 12.0, 8.0)
     }
 }

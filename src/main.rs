@@ -1,8 +1,10 @@
 mod camera;
 mod mesher;
+mod player;
 mod renderer;
 mod voxel;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -14,24 +16,38 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use camera::Camera;
 use mesher::mesh_chunk;
+use player::{Player, TICK_DT};
 use renderer::Renderer;
 use voxel::Chunk;
 
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    chunk: Chunk,
+    player:Player,
     camera: Camera,
-    last_frame: Instant,
+    pressed_keys: HashSet<KeyCode>,
+    last_time: Instant,
+    tick_accumulator: f32,
     paused: bool,
 }
 
 impl App {
     fn new() -> Self {
+        let chunk = Chunk::new_terrain();
+        let player = Player::new(chunk.find_spawn_pos());
+        let mut camera = Camera::new(16.0 / 9.0);
+        player.sync_camera(&mut camera);
+
         Self {
             window: None,
             renderer: None,
-            camera: Camera::new(16.0 / 9.0),
-            last_frame: Instant::now(),
+            chunk,
+            player,
+            camera,
+            pressed_keys: HashSet::new(),
+            last_time: Instant::now(),
+            tick_accumulator: 0.0,
             paused: false,
         }
     }
@@ -57,10 +73,37 @@ impl App {
 
     fn set_paused(&mut self, paused: bool){
         self.paused = paused;
-        self.last_frame = Instant::now();
+        self.last_time = Instant::now();
+        self.tick_accumulator = 0.0;
+        self.pressed_keys.clear();
         if let Some(window) = &self.window {
             Self::apply_cursor_state(window, self.paused);
             window.request_redraw();
+        }
+    }
+
+    fn advance_ticks(&mut self) {
+        let now = Instant::now();
+        let frame_dt = (now - self.last_time).as_secs_f32().min(0.25);
+        self.last_time = now;
+
+        if self.paused {
+            return;
+        }
+
+        self.tick_accumulator += frame_dt;
+        let mut ran_tick = false;
+        while self.tick_accumulator >= TICK_DT {
+            self.player.tick(&self.pressed_keys, &self.chunk, TICK_DT);
+            self.tick_accumulator -= TICK_DT;
+            ran_tick = true;
+        }
+
+        if ran_tick {
+            self.player.sync_camera(&mut self.camera);
+            if let Some(renderer) = &self.renderer {
+                renderer.update_camera(&self.camera);
+            }
         }
     }
 }
@@ -73,9 +116,8 @@ impl ApplicationHandler for App {
             let size = window.inner_size();
             self.camera.aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
 
-            let chunk = Chunk::new_terrain();
-            let (vertices, indices) = mesh_chunk(&chunk);
-
+            // let chunk = Chunk::new_terrain();
+            let (vertices, indices) = mesh_chunk(&self.chunk);
             let renderer = pollster::block_on(Renderer::new(
                 window.clone(),
                 &vertices,
@@ -83,6 +125,7 @@ impl ApplicationHandler for App {
                 &self.camera,
             ));
 
+            self.last_time = Instant::now();
             Self::apply_cursor_state(&window, self.paused);
             window.request_redraw();
 
@@ -97,7 +140,8 @@ impl ApplicationHandler for App {
         }
 
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            self.camera.process_mouse(dx, dy);
+            self.player.look(dx, dy, self.camera.sensitivity);
+            self.player.sync_camera(&mut self.camera);
             if let Some(renderer) = &self.renderer {
                 renderer.update_camera(&self.camera);
             }
@@ -131,40 +175,37 @@ impl ApplicationHandler for App {
                 event: 
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
-                        state: ElementState::Pressed,
+                        state,
                         repeat: false,
                         ..
                     },
                 ..
             } => {
-                if code == KeyCode::Escape {
+                if code == KeyCode::Escape && state == ElementState::Pressed {
                     self.set_paused(!self.paused);
                     return;
                 }
 
-                if self.paused {
-                    return;
-                }
-
-                let dt = self.last_frame.elapsed().as_secs_f32().min(0.1);
-                self.camera.process_key(code, dt);
-                if let Some(renderer) = &self.renderer {
-                    renderer.update_camera(&self.camera);
+                match state {
+                    ElementState::Pressed => {
+                        self.pressed_keys.insert(code);
+                    }
+                    ElementState::Released => {
+                        self.pressed_keys.remove(&code);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.last_frame = Instant::now();
+                self.advance_ticks();
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window){
-                    if !self.paused{
-                        match renderer.render() {
-                            Ok(_) => {}
-                            Err(wgpu::SurfaceError::Lost) => {
-                                let size = window.inner_size();
-                                renderer.resize(size.width, size.height);
-                            }
-                            Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
-                            Err(e) => eprintln!("Render Error: {:?}", e),
+                    match renderer.render(self.paused) {
+                        Ok(_) => {}
+                        Err(wgpu::SurfaceError::Lost) => {
+                            let size = window.inner_size();
+                            renderer.resize(size.width, size.height);
                         }
+                        Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
+                        Err(e) => eprintln!("Render Error: {:?}", e),
                     }
                     window.request_redraw();
                 }
