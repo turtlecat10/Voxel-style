@@ -1,0 +1,11 @@
+[package]
+name = "Game"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpu = "24.0"
+winit = "0.30"
+glam = "0.29"
+bytemuck = { version = "1.19", features = ["derive"] }
+pollster = "0.4"
