@@ -1,108 +1,311 @@
-use crate::voxel::{BlockType, Chunk, VoxelVertex, CHUNK_SIZE, CHUNK_SIZE_PADDED};
+use crate::voxel::{Block, BlockKind, Chunk, VoxelVertex, CHUNK_SIZE, CHUNK_SIZE_PADDED};
 
-pub fn mesh_chunk(chunk: &Chunk) -> (Vec<VoxelVertex>, Vec<u32>) {
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
+// pub fn mesh_chunk(chunk: &Chunk) -> (Vec<VoxelVertex>, Vec<u32>) {
+//     let mut vertices = Vec::new();
+//     let mut indices = Vec::new();
 
-    let mut axis_cols = [[[0u32; CHUNK_SIZE_PADDED]; CHUNK_SIZE_PADDED]; 3];
+//     let mut axis_cols = [[[0u32; CHUNK_SIZE_PADDED]; CHUNK_SIZE_PADDED]; 3];
 
-    for x in 0..CHUNK_SIZE {
-        for y in 0..CHUNK_SIZE {
-            for z in 0..CHUNK_SIZE {
-                if chunk.blocks[x][y][z] != BlockType::Air {
-                    axis_cols[0][x + 1][z + 1] |= 1 << (y + 1);
-                    axis_cols[1][y + 1][z + 1] |= 1 << (x + 1);
-                    axis_cols[2][x + 1][y + 1] |= 1 << (z + 1);
-                }
-            }
-        }
-    }
+//     for x in 0..CHUNK_SIZE {
+//         for y in 0..CHUNK_SIZE {
+//             for z in 0..CHUNK_SIZE {
+//                 if chunk.blocks[x][y][z].kind != BlockKind::Air {
+//                     axis_cols[0][x + 1][z + 1] |= 1 << (y + 1);
+//                     axis_cols[1][y + 1][z + 1] |= 1 << (x + 1);
+//                     axis_cols[2][x + 1][y + 1] |= 1 << (z + 1);
+//                 }
+//             }
+//         }
+//     }
 
-    let mut face_masks = [[[0u32; CHUNK_SIZE]; CHUNK_SIZE]; 6];
+//     let mut face_masks = [[[0u32; CHUNK_SIZE]; CHUNK_SIZE]; 6];
+//     let mut dirty_face_masks = [[[0u32; CHUNK_SIZE]; CHUNK_SIZE]; 6];
 
-    for axis in 0..3 {
-        for a in 0..CHUNK_SIZE {
-            for b in 0..CHUNK_SIZE {
-                let col = axis_cols[axis][a + 1][b + 1];
-                let pos_faces = col & !(col >> 1);
-                let neg_faces = col & !(col << 1);
+//     for axis in 0..3 {
+//         for a in 0..CHUNK_SIZE {
+//             for b in 0..CHUNK_SIZE {
+//                 let col = axis_cols[axis][a + 1][b + 1];
+//                 let pos_faces = col & !(col >> 1);
+//                 let neg_faces = col & !(col << 1);
 
-                face_masks[axis * 2][a][b] = (pos_faces >> 1) & 0xFFFF;
-                face_masks[axis * 2 + 1][a][b] = (neg_faces >> 1) & 0xFFFF;
-            }
-        }
-    }
+//                 face_masks[axis * 2][a][b] = (pos_faces >> 1) & 0xFFFF;
+//                 face_masks[axis * 2 + 1][a][b] = (neg_faces >> 1) & 0xFFFF;
+//             }
+//         }
+//     }
 
-    for dir in 0..6 {
-        let is_positive = dir % 2 == 0;
-        let axis = dir / 2;
+//     for x in 0..CHUNK_SIZE {
+//         for y in 0..CHUNK_SIZE {
+//             for z in 0..CHUNK_SIZE {
+//                 if chunk.dirty_blocks[x][y][z] {
+//                     dirty_face_masks[0][x][z] |= 1 << y;
+//                     dirty_face_masks[1][x][z] |= 1 << y;
+//                     dirty_face_masks[2][y][z] |= 1 << x;
+//                     dirty_face_masks[3][y][z] |= 1 << x;
+//                     dirty_face_masks[4][x][y] |= 1 << z;
+//                     dirty_face_masks[5][x][y] |= 1 << z;
+//                 }
+//             }
+//         }
+//     }
 
-        for slice in 0..CHUNK_SIZE {
-            let mut grid = [[BlockType::Air; CHUNK_SIZE]; CHUNK_SIZE];
-            for a in 0..CHUNK_SIZE {
-                for b in 0..CHUNK_SIZE {
-                    if (face_masks[dir][a][b] >> slice) & 1 == 1 {
-                        let (x, y, z) = match axis {
-                            0 => (a, slice, b),
-                            1 => (slice, a, b),
-                            _ => (a, b, slice),
-                        };
-                        grid[a][b] = chunk.blocks[x][y][z];
-                    }
-                }
-            }
+//     for dir in 0..6 {
+//         let is_positive = dir % 2 == 0;
+//         let axis = dir / 2;
 
-            for a in 0..CHUNK_SIZE {
-                let mut b = 0;
-                while b < CHUNK_SIZE {
-                    let block = grid[a][b];
-                    if block == BlockType::Air {
-                        b += 1;
-                        continue;
-                    }
+//         for slice in 0..CHUNK_SIZE {
+//             let mut grid = [[Block::air(); CHUNK_SIZE]; CHUNK_SIZE];
+//             let mut slice_has_dirty = false;
+//             for a in 0..CHUNK_SIZE {
+//                 for b in 0..CHUNK_SIZE {
+//                     if ((dirty_face_masks[dir][a][b] >> slice) & 1) == 1 {
+//                         slice_has_dirty = true;
+//                     }
+//                     if (face_masks[dir][a][b] >> slice) & 1 == 1 {
+//                         let (x, y, z) = match axis {
+//                             0 => (a, slice, b),
+//                             1 => (slice, a, b),
+//                             _ => (a, b, slice),
+//                         };
+//                         grid[a][b] = chunk.blocks[x][y][z];
+//                     }
+//                 }
+//             }
 
-                    let mut width = 1;
-                    while b + width < CHUNK_SIZE && grid[a][b + width] == block {
-                        width += 1;
-                    }
+//             if !slice_has_dirty {
+//                 continue;
+//             }
 
-                    let mut height = 1;
-                    'outer: while a + height < CHUNK_SIZE {
-                        for k in 0..width {
-                            if grid[a + height][b + k] != block {
-                                break 'outer;
-                            }
-                        }
-                        height += 1;
-                    }
+//             for a in 0..CHUNK_SIZE {
+//                 let mut b = 0;
+//                 while b < CHUNK_SIZE {
+//                     let block = grid[a][b];
+//                     if block.kind == BlockKind::Air {
+//                         b += 1;
+//                         continue;
+//                     }
 
-                    for da in 0..height {
-                        for db in 0..width {
-                            grid[a + da][b + db]= BlockType::Air;
-                        }
-                    }
+//                     let mut width = 1;
+//                     while b + width < CHUNK_SIZE && grid[a][b + width].kind == block.kind {
+//                         width += 1;
+//                     }
 
-                    let tex_id = get_texture_id(block, dir);
-                    emit_quad(&mut vertices, &mut indices, dir as u32, slice as u32 + if is_positive { 1 } else { 0 }, a as u32, b as u32, height as u32, width as u32, tex_id,);
+//                     let mut height = 1;
+//                     'outer: while a + height < CHUNK_SIZE {
+//                         for k in 0..width {
+//                             if grid[a + height][b + k].kind != block.kind {
+//                                 break 'outer;
+//                             }
+//                         }
+//                         height += 1;
+//                     }
 
-                    b += width;
-                }
-            }
-        }
-    }
-    (vertices, indices)
+//                     for da in 0..height {
+//                         for db in 0..width {
+//                             grid[a + da][b + db]= Block::air();
+//                         }
+//                     }
+
+//                     let tex_id = get_texture_id(block, dir);
+//                     emit_quad(&mut vertices, &mut indices, dir as u32, slice as u32 + if is_positive { 1 } else { 0 }, a as u32, b as u32, height as u32, width as u32, tex_id,);
+
+//                     b += width;
+//                 }
+//             }
+//         }
+//     }
+//     (vertices, indices)
+// }
+
+#[derive(Clone, Default)]
+struct SliceMesh {
+    vertices: Vec<VoxelVertex>,
+    indices: Vec<u32>,
 }
 
-fn get_texture_id(block: BlockType, dir: usize) -> u32 {
-    match block {
-        BlockType::Grass => match dir {
+pub struct ChunkMeshCache {
+    slices: [[SliceMesh; CHUNK_SIZE]; 6],
+    initialized: bool,
+}
+
+impl ChunkMeshCache {
+    pub fn new() -> Self {
+        Self {
+            slices: std::array::from_fn(|_| std::array::from_fn(|_| SliceMesh::default())),
+            initialized: false,
+        }
+    }
+
+    pub fn update_and_build(&mut self, chunk: &Chunk) -> (Vec<VoxelVertex>, Vec<u32>) {
+        let mut axis_cols = [[[0u32; CHUNK_SIZE_PADDED]; CHUNK_SIZE_PADDED]; 3];
+
+        for x in 0..CHUNK_SIZE {
+            for y in 0..CHUNK_SIZE {
+                for z in 0..CHUNK_SIZE {
+                    if chunk.blocks[x][y][z].kind != BlockKind::Air {
+                        axis_cols[0][x + 1][z + 1] |= 1 << (y + 1);
+                        axis_cols[1][y + 1][z + 1] |= 1 << (x + 1);
+                        axis_cols[2][x + 1][y + 1] |= 1 << (z + 1);
+                    }
+                }
+            }
+        }
+
+        let mut face_masks = [[[0u32; CHUNK_SIZE]; CHUNK_SIZE]; 6];
+        let mut dirty_face_masks = [[[0u32; CHUNK_SIZE]; CHUNK_SIZE]; 6];
+
+        for axis in 0..3 {
+            for a in 0..CHUNK_SIZE {
+                for b in 0..CHUNK_SIZE {
+                    let col = axis_cols[axis][a + 1][b + 1];
+                    let pos_faces = col & !(col >> 1);
+                    let neg_faces = col & !(col << 1);
+
+                    face_masks[axis * 2][a][b] = (pos_faces >> 1) & 0xFFFF;
+                    face_masks[axis * 2 + 1][a][b] = (neg_faces >> 1) & 0xFFFF;
+                }
+            }
+        }
+
+        for x in 0..CHUNK_SIZE {
+            for y in 0..CHUNK_SIZE {
+                for z in 0..CHUNK_SIZE {
+                    if !self.initialized || chunk.dirty_blocks[x][y][z] {
+                        dirty_face_masks[0][x][z] |= 1 << y;
+                        dirty_face_masks[1][x][z] |= 1 << y;
+                        dirty_face_masks[2][y][z] |= 1 << x;
+                        dirty_face_masks[3][y][z] |= 1 << x;
+                        dirty_face_masks[4][x][y] |= 1 << z;
+                        dirty_face_masks[5][x][y] |= 1 << z;
+                    }
+                }
+            }
+        }
+
+        for dir in 0..6 {
+            let is_positive = dir % 2 == 0;
+            let axis = dir / 2;
+            
+            for slice in 0..CHUNK_SIZE {
+                let mut slice_has_dirty = !self.initialized;
+                if !slice_has_dirty {
+                    for a in 0..CHUNK_SIZE {
+                        for b in 0..CHUNK_SIZE {
+                            if ((dirty_face_masks[dir][a][b] >> slice) & 1) == 1 {
+                                slice_has_dirty = true;
+                                break;
+                            }
+                        }
+                        if slice_has_dirty {
+                            break;
+                        }
+                    }
+                }
+
+                if !slice_has_dirty {
+                    continue;
+                }
+
+                let mut grid = [[Block::air(); CHUNK_SIZE]; CHUNK_SIZE];
+                for a in 0..CHUNK_SIZE {
+                    for b in 0..CHUNK_SIZE {
+                        if (face_masks[dir][a][b] >> slice) & 1 == 1 {
+                            let (x, y, z) = match axis {
+                                0 => (a, slice, b),
+                                1 => (slice, a, b),
+                                _ => (a, b, slice),
+                            };
+                            grid[a][b] = chunk.blocks[x][y][z];
+                        }
+                    }
+                }
+
+                let mut slice_vertices = Vec::new();
+                let mut slice_indices = Vec::new();
+
+                for a in 0..CHUNK_SIZE {
+                    let mut b = 0;
+                    while b < CHUNK_SIZE {
+                        let block = grid[a][b];
+                        if block.kind == BlockKind::Air {
+                            b += 1;
+                            continue;
+                        }
+
+                        let mut width = 1;
+                        while b + width < CHUNK_SIZE && grid[a][b + width].kind == block.kind {
+                            width += 1;
+                        }
+
+                        let mut height = 1;
+                        'outer: while a + height < CHUNK_SIZE {
+                            for k in 0..width {
+                                if grid[a + height][b + k].kind != block.kind {
+                                    break 'outer;
+                                }
+                            }
+                            height += 1;
+                        }
+
+                        for da in 0..height {
+                            for db in 0..width {
+                                grid[a + da][b + db] = Block::air();
+                            }
+                        }
+
+                        let tex_id = get_texture_id(block, dir);
+                        emit_quad(
+                            &mut slice_vertices,
+                            &mut slice_indices,
+                            dir as u32,
+                            slice as u32 + if is_positive { 1 } else { 0 },
+                            a as u32,
+                            b as u32,
+                            height as u32,
+                            width as u32,
+                            tex_id,
+                        );
+
+                        b += width;
+                    }
+                }
+
+                self.slices[dir][slice] = SliceMesh {
+                    vertices: slice_vertices,
+                    indices: slice_indices,
+                };
+            }
+        }
+
+        self.initialized = true;
+        
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for dir in 0..6 {
+            for slice in 0..CHUNK_SIZE {
+                let sm = &self.slices[dir][slice];
+                let base = vertices.len() as u32;
+                vertices.extend_from_slice(&sm.vertices);
+                for &idx in &sm.indices {
+                    indices.push(base + idx);
+                }
+            }
+        }
+        (vertices, indices)
+    }
+}
+
+
+fn get_texture_id(block: Block, dir: usize) -> u32 {
+    match block.kind {
+        BlockKind::Grass => match dir {
             0 => 0,
             1 => 2,
             _ => 1,
         },
-        BlockType::Dirt => 2,
-        BlockType::Stone => 3,
-        BlockType::Air => 0,
+        BlockKind::Dirt => 2,
+        BlockKind::Stone => 3,
+        BlockKind::Air => 0,
     }
 }
 

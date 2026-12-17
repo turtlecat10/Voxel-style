@@ -1,5 +1,5 @@
 use glam::{Mat4, Vec3};
-use winit::keyboard::KeyCode;
+// use winit::keyboard::KeyCode;
 
 pub struct Camera {
     pub position: Vec3,
@@ -7,6 +7,7 @@ pub struct Camera {
     pub pitch: f32,
     pub aspect: f32,
     pub sensitivity: f32,
+    pub fov_degrees: f32,
 }
 
 impl Camera {
@@ -17,7 +18,12 @@ impl Camera {
             pitch: -30.0_f32.to_radians(),
             aspect,
             sensitivity: 0.0025,
+            fov_degrees: 70.0,
         }
+    }
+
+    pub fn set_fov_degrees(&mut self, fov: f32) {
+        self.fov_degrees = fov.clamp(40.0, 110.0);
     }
 
     pub fn build_view_projection_matrix(&self) -> Mat4 {
@@ -28,7 +34,7 @@ impl Camera {
         ).normalize();
 
         let view = Mat4::look_to_rh(self.position, forward, Vec3::Y);
-        let proj = Mat4::perspective_rh(40.0_f32.to_radians(), self.aspect, 0.1, 200.0);
+        let proj = Mat4::perspective_rh(self.fov_degrees.to_radians(), self.aspect, 0.1, 200.0);
         proj * view
     }
 

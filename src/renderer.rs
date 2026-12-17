@@ -3,14 +3,21 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::camera::Camera;
+use crate::gui::{GuiElement, Rect};
 use crate::voxel::VoxelVertex;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod,  bytemuck::Zeroable)]
-struct OverlayUniform {
+struct GuiUniform {
     screen_size: [f32; 2],
-    paused: u32,
-    _pad: u32,
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct GuiQuadInstance {
+    rect: [f32; 4],
+    color: [f32; 4],
 }
 
 pub struct Renderer {
@@ -26,7 +33,9 @@ pub struct Renderer {
     texture_bind_group: wgpu::BindGroup,
     overlay_buffer: wgpu::Buffer,
     overlay_bind_group: wgpu::BindGroup,
-    vertex_buffer:wgpu::Buffer,
+    gui_quad_vertex_buffer: wgpu::Buffer,
+    gui_quad_index_buffer: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     num_indices: u32,
 }
@@ -149,7 +158,8 @@ impl Renderer {
             cache: None,
         });
 
-        let (overlay_buffer, overlay_bind_group, overlay_pipeline) = Self::create_overlay(&device, &queue, &config);
+        // let (overlay_buffer, overlay_bind_group, overlay_pipeline) = Self::create_overlay(&device, &queue, &config);
+        let (overlay_buffer, overlay_bind_group, overlay_pipeline, gui_quad_vertex_buffer, gui_quad_index_buffer,) = Self::create_overlay(&device, &config);
 
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Vertex Buffer"),
@@ -176,6 +186,8 @@ impl Renderer {
             texture_bind_group,
             overlay_buffer,
             overlay_bind_group,
+            gui_quad_vertex_buffer,
+            gui_quad_index_buffer,
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
@@ -188,10 +200,9 @@ impl Renderer {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
             self.depth_view = Self::create_depth_texture(&self.device, &self.config);
-            let uniform = OverlayUniform {
+            let uniform = GuiUniform {
                 screen_size: [width as f32, height as f32],
-                paused: 0,
-                _pad: 0,
+                _pad: [0.0, 0.0],
             };
             self.queue.write_buffer(&self.overlay_buffer, 0, bytemuck::bytes_of(&uniform));
         }
@@ -202,13 +213,82 @@ impl Renderer {
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&view_proj));
     }
 
-    pub fn render(&mut self, paused: bool) -> Result<(), wgpu::SurfaceError> {
-        let uniform = OverlayUniform {
+    pub fn update_mesh(&mut self, vertices: &[VoxelVertex], indices: &[u32]) {
+        self.vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Vertex Buffer"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Index Buffer"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.num_indices = indices.len() as u32;
+    }
+
+    fn collect_gui_quads(el: &GuiElement, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>) {
+        match el {
+            GuiElement::Panel { rect, color, children } => {
+                out.push(GuiQuadInstance {
+                    rect: [rect.x, rect.y, rect.w, rect.h],
+                    color: *color,
+                });
+                for child in children {
+                    Self::collect_gui_quads(child, cursor, out);
+                }
+            }
+            GuiElement::Button(btn) => {
+                let hovered = btn.rect.contains(cursor[0], cursor[1]);
+                let col = if hovered { btn.hover_color } else { btn.color };
+                out.push(GuiQuadInstance {
+                    rect: [btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h],
+                    color: col,
+                });
+            }
+            GuiElement::Slider(slider) => {
+                let t = slider.normalized();
+                let fill_w = slider.track.w * t;
+                let knob_w = 12.0;
+                let knob_h = slider.track.h + 10.0;
+                let knob_x = (slider.track.x + fill_w - knob_w * 0.5).clamp(slider.track.x, slider.track.x + slider.track.w - knob_w);
+                let knob_y = slider.track.y + (slider.track.h - knob_h) * 0.5;
+
+                let track_rect = Rect::new(slider.track.x, slider.track.y, slider.track.w, slider.track.h);
+                out.push(GuiQuadInstance {
+                    rect: [track_rect.x, track_rect.y, track_rect.w, track_rect.h],
+                    color: slider.track_color,
+                });
+                if fill_w > 0.0 {
+                    out.push(GuiQuadInstance {
+                        rect: [slider.track.x, slider.track.y, fill_w, slider.track.h],
+                        color: slider.fill_color,
+                    });
+                }
+                out.push(GuiQuadInstance {
+                    rect: [knob_x, knob_y, knob_w, knob_h],
+                    color: slider.knob_color,
+                });
+            }
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        paused: bool,
+        gui_root: Option<&GuiElement>,
+        cursor_pos: [f32; 2],
+    ) -> Result<(), wgpu::SurfaceError> {
+        let uniform = GuiUniform {
             screen_size: [self.config.width as f32, self.config.height as f32],
-            paused: u32::from(paused),
-            _pad: 0,
+            _pad: [0.0, 0.0],
         };
         self.queue.write_buffer(&self.overlay_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        let mut gui_instances = Vec::new();
+        if paused && let Some(root) = gui_root {
+            Self::collect_gui_quads(root, cursor_pos, &mut gui_instances);
+        }
 
         let output = self.surface.get_current_texture()?;
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -250,7 +330,13 @@ impl Renderer {
             render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
         }
 
-        if paused {
+        if paused && !gui_instances.is_empty(){
+            let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("GUI Instance Buffer"),
+                contents: bytemuck::cast_slice(&gui_instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
             let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Pause Overlay Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -268,7 +354,10 @@ impl Renderer {
 
             overlay_pass.set_pipeline(&self.overlay_pipeline);
             overlay_pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-            overlay_pass.draw(0..3, 0..1);
+            overlay_pass.set_vertex_buffer(0, self.gui_quad_vertex_buffer.slice(..));
+            overlay_pass.set_vertex_buffer(1, instance_buffer.slice(..));
+            overlay_pass.set_index_buffer(self.gui_quad_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            overlay_pass.draw_indexed(0..6, 0, 0..gui_instances.len() as u32);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -278,13 +367,11 @@ impl Renderer {
 
     fn create_overlay(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         config: &wgpu::SurfaceConfiguration,
-    ) -> (wgpu::Buffer, wgpu::BindGroup, wgpu::RenderPipeline) {
-        let uniform = OverlayUniform {
+    ) -> (wgpu::Buffer, wgpu::BindGroup, wgpu::RenderPipeline, wgpu::Buffer, wgpu::Buffer,) {
+        let uniform = GuiUniform {
             screen_size: [config.width as f32, config.height as f32],
-            paused: 0,
-            _pad: 0,
+            _pad: [0.0, 0.0],
         };
         let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Overlay Uniform Buffer"),
@@ -296,7 +383,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -324,13 +411,58 @@ impl Renderer {
             push_constant_ranges: &[],
         });
 
+        let quad_corners: [[f32; 2]; 4] = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        let quad_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("GUI Quad Corner Buffer"),
+            contents: bytemuck::cast_slice(&quad_corners),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("GUI Quad Index Buffer"),
+            contents: bytemuck::cast_slice(&quad_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Pause Overlay Pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_main"),
-                buffers: &[],
+                buffers: &[
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x2,
+                        }],
+                    },
+                    wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<GuiQuadInstance>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                offset: 0,
+                                shader_location: 1,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 16,
+                                shader_location: 2,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                        ],
+                    },
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -353,7 +485,7 @@ impl Renderer {
             cache: None,
         });
 
-        (buffer, bind_group, pipeline)
+        (buffer, bind_group, pipeline, quad_vb, quad_ib)
     }
 
     fn create_depth_texture( device: &wgpu::Device, config: &wgpu::SurfaceConfiguration,) -> wgpu::TextureView {

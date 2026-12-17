@@ -1,4 +1,5 @@
 mod camera;
+mod gui;
 mod mesher;
 mod player;
 mod renderer;
@@ -9,21 +10,24 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use camera::Camera;
-use mesher::mesh_chunk;
+use gui::{GuiAction, GuiState};
+use mesher::ChunkMeshCache;
 use player::{Player, TICK_DT};
 use renderer::Renderer;
-use voxel::Chunk;
+use voxel::{Block, Chunk};
 
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     chunk: Chunk,
+    mesh_cache: ChunkMeshCache,
+    gui: GuiState,
     player:Player,
     camera: Camera,
     pressed_keys: HashSet<KeyCode>,
@@ -38,11 +42,14 @@ impl App {
         let player = Player::new(chunk.find_spawn_pos());
         let mut camera = Camera::new(16.0 / 9.0);
         player.sync_camera(&mut camera);
+        let gui = GuiState::build_pause_menu(1280.0, 720.0, camera.fov_degrees);
 
         Self {
             window: None,
             renderer: None,
             chunk,
+            mesh_cache: ChunkMeshCache::new(),
+            gui,
             player,
             camera,
             pressed_keys: HashSet::new(),
@@ -77,8 +84,34 @@ impl App {
         self.tick_accumulator = 0.0;
         self.pressed_keys.clear();
         if let Some(window) = &self.window {
+            let size = window.inner_size();
+            if self.paused {
+                self.gui.relayout(size.width.max(1) as f32, size.height.max(1) as f32);
+            }
             Self::apply_cursor_state(window, self.paused);
             window.request_redraw();
+        }
+    }
+
+    fn apply_gui_action(&mut self, action: GuiAction) {
+        match action {
+            GuiAction::Resume => self.set_paused(false),
+            GuiAction::SetFov(fov) => {
+                self.camera.set_fov_degrees(fov);
+                if let Some(renderer) = &self.renderer {
+                    renderer.update_camera(&self.camera);
+                }
+            }
+        }
+    }
+
+    fn refresh_chunk_mesh_if_dirty(&mut self) {
+        if self.chunk.needs_remesh {
+            let (vertices, indices) = self.mesh_cache.update_and_build(&self.chunk);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.update_mesh(&vertices, &indices);
+            }
+            self.chunk.clear_dirty_tracking();
         }
     }
 
@@ -117,7 +150,8 @@ impl ApplicationHandler for App {
             self.camera.aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
 
             // let chunk = Chunk::new_terrain();
-            let (vertices, indices) = mesh_chunk(&self.chunk);
+            let (vertices, indices) = self.mesh_cache.update_and_build(&self.chunk);
+            self.chunk.clear_dirty_tracking();
             let renderer = pollster::block_on(Renderer::new(
                 window.clone(),
                 &vertices,
@@ -167,8 +201,38 @@ impl ApplicationHandler for App {
                         renderer.update_camera(&self.camera);
                     }
                 }
+                self.gui.relayout(physical_size.width.max(1) as f32, physical_size.height.max(1) as f32);
                 if !self.paused && let Some(window) = &self.window {
                     Self::center_cursor(window);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.paused && let Some(action) = self.gui.on_cursor_moved(position.x as f32, position.y as f32) {
+                    self.apply_gui_action(action);
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                match state {
+                    ElementState::Pressed => {
+                        if self.paused {
+                            let pos = self.gui.cursor_pos;
+                            if let Some(action) = self.gui.on_mouse_press(pos[0], pos[1]) {
+                                self.apply_gui_action(action);
+                            }
+                        } else if let Some((bx, by, bz)) = self.player.raycast_target_block(&self.chunk, 6.0) {
+                            self.chunk.set_block(bx, by, bz, Block::air());
+                            self.refresh_chunk_mesh_if_dirty();
+                        }
+                    }
+                    ElementState::Released => {
+                        if self.paused {
+                            self.gui.on_mouse_release();
+                        }
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -198,7 +262,7 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 self.advance_ticks();
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window){
-                    match renderer.render(self.paused) {
+                    match renderer.render(self.paused, Some(&self.gui.root), self.gui.cursor_pos) {
                         Ok(_) => {}
                         Err(wgpu::SurfaceError::Lost) => {
                             let size = window.inner_size();

@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
-use crate::voxel::Chunk;
+use crate::voxel::{Block, Chunk};
 
 pub const PLAYER_WIDTH: f32 = 0.7;
 pub const PLAYER_DEPTH: f32 = 0.7;
@@ -50,6 +50,96 @@ impl Player {
         camera.position = self.position + Vec3::new(0.0, PLAYER_EYE_HEIGHT, 0.0);
         camera.yaw = self.yaw;
         camera.pitch = self.pitch;
+    }
+
+    pub fn look_dir(&self) -> Vec3 {
+        Vec3::new(
+            self.yaw.cos() * self.pitch.cos(),
+            self.pitch.sin(),
+            self.yaw.sin() * self.pitch.cos(),
+        ).normalize()
+    }
+
+    pub fn raycast_target_block(&self, chunk: &Chunk, max_distance: f32) -> Option<(usize, usize, usize)> {
+        let origin = self.position + Vec3::new(0.0, PLAYER_EYE_HEIGHT, 0.0);
+        let dir = self.look_dir();
+
+        let mut x = origin.x.floor() as i32;
+        let mut y = origin.y.floor() as i32;
+        let mut z = origin.z.floor() as i32;
+
+        let step_x = if dir.x > 0.0 { 1 } else if dir.x < 0.0 { -1 } else { 0 };
+        let step_y = if dir.y > 0.0 { 1 } else if dir.y < 0.0 { -1 } else { 0 };
+        let step_z = if dir.z > 0.0 { 1 } else if dir.z < 0.0 { -1 } else { 0 };
+
+        let t_delta_x = if step_x != 0 { (1.0 / dir.x).abs() } else { f32::INFINITY };
+        let t_delta_y = if step_y != 0 { (1.0 / dir.y).abs() } else { f32::INFINITY };
+        let t_delta_z = if step_z != 0 { (1.0 / dir.z).abs() } else { f32::INFINITY };
+
+        let mut t_max_x = if step_x > 0 {
+            ((x + 1) as f32 - origin.x) / dir.x
+        } else if step_x < 0 {
+            (x as f32 - origin.x) / dir.x
+        } else {
+            f32::INFINITY
+        };
+
+        let mut t_max_y = if step_y > 0 {
+            ((y + 1) as f32 - origin.y) / dir.y
+        } else if step_y < 0 {
+            (y as f32 - origin.y) / dir.y
+        } else {
+            f32::INFINITY
+        };
+
+        let mut t_max_z = if step_z > 0 {
+            ((z + 1) as f32 - origin.z) / dir.z
+        } else if step_z < 0 {
+            (z as f32 - origin.z) / dir.z
+        } else {
+            f32::INFINITY
+        };
+
+        let mut dist = 0.0;
+        loop {
+            if let Some(block) = chunk.get_block(x, y, z) && block != Block::air() && block.is_solid() && x >= 0 && y >= 0 && z >= 0 {
+                return Some((x as usize, y as usize, z as usize));
+            }
+
+            if t_max_x < t_max_y {
+                if t_max_x < t_max_z {
+                    dist = t_max_x;
+                    if dist > max_distance {
+                        break;
+                    }
+                    x += step_x;
+                    t_max_x += t_delta_x;
+                } else {
+                    dist = t_max_z;
+                    if dist > max_distance {
+                        break;
+                    }
+                    z += step_z;
+                    t_max_z += t_delta_z;
+                }
+            } else if t_max_y < t_max_z {
+                dist = t_max_y;
+                if dist > max_distance {
+                    break;
+                }
+                y += step_y;
+                t_max_y += t_delta_y;
+            } else {
+                dist = t_max_z;
+                if dist > max_distance {
+                    break;
+                }
+                z += step_z;
+                t_max_z += t_delta_z;
+            }
+        }
+
+        None
     }
 
     pub fn tick(&mut self, keys: &HashSet<KeyCode>, chunk: &Chunk, dt: f32) {
