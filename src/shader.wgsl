@@ -4,6 +4,13 @@ struct CameraUniform {
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
 
+struct ChunkUniform {
+    offset: vec3<f32>,
+    _pad: f32,
+};
+@group(0) @binding(1)
+var<uniform> chunk_uniform: ChunkUniform;
+
 @group(1) @binding(0)
 var tex_array: texture_2d_array<f32>;
 @group(1) @binding(1)
@@ -30,7 +37,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     let normal_id = (in.packed_data >> 15u) & 0x7u;
     let tex_id = (in.packed_data >> 18u) & 0xFFu;
 
-    let world_pos = vec3<f32>(x, y, z);
+    let world_pos = vec3<f32>(x, y, z) + chunk_uniform.offset;
     out.clip_position = camera.view_proj * vec4<f32>(world_pos, 1.0);
     out.tex_id = tex_id;
 

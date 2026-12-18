@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
@@ -20,6 +21,22 @@ struct GuiQuadInstance {
     color: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ChunkOffsetUniform {
+    offset: [f32; 3],
+    _pad: f32,
+}
+
+pub struct ChunkMeshGpu {
+    pub offset: [f32; 3],
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub num_indices: u32,
+    pub offset_buffer: wgpu::Buffer,
+    pub bind_group: wgpu::BindGroup,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -29,22 +46,19 @@ pub struct Renderer {
     overlay_pipeline: wgpu::RenderPipeline,
     depth_view: wgpu::TextureView,
     camera_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
+    chunk_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group: wgpu::BindGroup,
     overlay_buffer: wgpu::Buffer,
     overlay_bind_group: wgpu::BindGroup,
     gui_quad_vertex_buffer: wgpu::Buffer,
     gui_quad_index_buffer: wgpu::Buffer,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    num_indices: u32,
+    chunk_meshes: HashMap<(i32, i32), ChunkMeshGpu>,
 }
 
 impl Renderer {
     pub async fn new(
         window: Arc<Window>,
-        vertices: &[VoxelVertex],
-        indices: &[u32],
+        chunks_data: &[((i32, i32), [f32; 3], Vec<VoxelVertex>, Vec<u32>)],
         camera: &Camera,
     ) -> Self {
         let size = window.inner_size();
@@ -81,35 +95,47 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let camera_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+        let chunk_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
-            label: Some("camera_bind_group_layout"),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+            label: Some("chunk_bind_group_layout"),
         });
 
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout: &camera_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-            label: Some("camera_bind_group"),
-        });
+        // let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        //     layout: &camera_bind_group_layout,
+        //     entries: &[wgpu::BindGroupEntry {
+        //         binding: 0,
+        //         resource: camera_buffer.as_entire_binding(),
+        //     }],
+        //     label: Some("camera_bind_group"),
+        // });
 
         let (texture_bind_group_layout, texture_bind_group) = Self::create_texture_array(&device, &queue);
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Render Pipeline Layout"),
-            bind_group_layouts: &[&camera_bind_group_layout, &texture_bind_group_layout],
+            bind_group_layouts: &[&chunk_bind_group_layout, &texture_bind_group_layout],
             push_constant_ranges: &[],
         });
 
@@ -161,17 +187,20 @@ impl Renderer {
         // let (overlay_buffer, overlay_bind_group, overlay_pipeline) = Self::create_overlay(&device, &queue, &config);
         let (overlay_buffer, overlay_bind_group, overlay_pipeline, gui_quad_vertex_buffer, gui_quad_index_buffer,) = Self::create_overlay(&device, &config);
 
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Vertex Buffer"),
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Index Buffer"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let mut chunk_meshes = HashMap::with_capacity(chunks_data.len());
+        for (coord, offset, vertices, indices) in chunks_data {
+            chunk_meshes.insert(
+                *coord,
+                Self::build_chunk_gpu(
+                    &device,
+                    &chunk_bind_group_layout,
+                    &camera_buffer,
+                    *offset,
+                    vertices,
+                    indices,
+                ),
+            );
+        }
 
         Self {
             surface,
@@ -182,15 +211,64 @@ impl Renderer {
             overlay_pipeline,
             depth_view,
             camera_buffer,
-            camera_bind_group,
+            chunk_bind_group_layout,
             texture_bind_group,
             overlay_buffer,
             overlay_bind_group,
             gui_quad_vertex_buffer,
             gui_quad_index_buffer,
+            chunk_meshes,
+        }
+    }
+
+    fn build_chunk_gpu(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        camera_buffer: &wgpu::Buffer,
+        offset: [f32; 3],
+        vertices: &[VoxelVertex],
+        indices: &[u32],
+    ) -> ChunkMeshGpu {
+        let offset_uniform = ChunkOffsetUniform {
+            offset,
+            _pad: 0.0,
+        };
+        let offset_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Chunk OFfset Buffer"),
+            contents: bytemuck::bytes_of(&offset_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: offset_buffer.as_entire_binding(),
+                },
+            ],
+            label: Some("chunk_bind_group"),
+        });
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Vertex Buffer"),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Index Buffer"),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        ChunkMeshGpu {
+            offset,
             vertex_buffer,
             index_buffer,
             num_indices: indices.len() as u32,
+            offset_buffer,
+            bind_group,
         }
     }
 
@@ -213,19 +291,59 @@ impl Renderer {
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&view_proj));
     }
 
-    pub fn update_mesh(&mut self, vertices: &[VoxelVertex], indices: &[u32]) {
-        self.vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Vertex Buffer"),
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        self.index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Index Buffer"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        self.num_indices = indices.len() as u32;
+    pub fn insert_or_update_chunk_mesh(
+        &mut self,
+        coord: (i32, i32),
+        offset: [f32; 3],
+        vertices: &[VoxelVertex],
+        indices: &[u32],
+    ) {
+        if let Some(cm) = self.chunk_meshes.get_mut(&coord) {
+            cm.vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Vertex Buffer"),
+                contents: bytemuck::cast_slice(vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            cm.index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Index Buffer"),
+                contents: bytemuck::cast_slice(indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            cm.num_indices = indices.len() as u32;
+        } else {
+            self.chunk_meshes.insert(
+                coord,
+                Self::build_chunk_gpu(
+                    &self.device,
+                    &self.chunk_bind_group_layout,
+                    &self.camera_buffer,
+                    offset,
+                    vertices,
+                    indices,
+                ),
+            );
+        }
     }
+
+    pub fn remove_chunk_mesh(&mut self, coord: (i32, i32)) {
+        self.chunk_meshes.remove(&coord);
+    }
+
+    // pub fn update_chunk_mesh(&mut self, chunk_idx: usize, vertices: &[VoxelVertex], indices: &[u32]) {
+    //     if let Some(cm) = self.chunk_meshes.get_mut(chunk_idx) {
+    //         cm.vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    //             label: Some("Vertex Buffer"),
+    //             contents: bytemuck::cast_slice(vertices),
+    //             usage: wgpu::BufferUsages::VERTEX,
+    //         });
+    //         cm.index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    //             label: Some("Index Buffer"),
+    //             contents: bytemuck::cast_slice(indices),
+    //             usage: wgpu::BufferUsages::INDEX,
+    //         });
+    //         cm.num_indices = indices.len() as u32;
+    //     }
+    // }
 
     fn collect_gui_quads(el: &GuiElement, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>) {
         match el {
@@ -273,9 +391,117 @@ impl Renderer {
         }
     }
 
+    fn push_crosshair_quads(&self, out: &mut Vec<GuiQuadInstance>) {
+        let cx = self.config.width as f32 * 0.5;
+        let cy = self.config.height as f32 * 0.5;
+        let arm_len = 10.0;
+        let thickness = 2.0;
+        let color = [1.0, 1.0, 1.0, 0.9];
+
+        out.push(GuiQuadInstance {
+            rect: [cx - arm_len, cy - thickness * 0.5, arm_len * 2.0, thickness],
+            color,
+        });
+
+        out.push(GuiQuadInstance {
+            rect: [cx - thickness * 0.5, cy - arm_len, thickness, arm_len * 2.0],
+            color,
+        });
+    }
+
+    fn push_line_segment_quad(
+        p0: glam::Vec2,
+        p1: glam::Vec2,
+        thickness: f32,
+        color: [f32; 4],
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let delta = p1 - p0;
+        let len = delta.length();
+        if len < 0.5 {
+            return;
+        }
+        let steps = (len / 4.0).ceil().clamp(1.0, 256.0) as usize;
+        for i in 0..steps { 
+            let t = (i as f32 + 0.5) / steps as f32;
+            let pt = p0 + delta * t;
+            out.push(GuiQuadInstance {
+                rect: [
+                    pt.x - thickness * 0.5,
+                    pt.y - thickness * 0.5,
+                    thickness,
+                    thickness,
+                ],
+                color,
+            });
+        }
+    }
+
+    fn push_target_block_highlight_quads(
+        &self, camera: &Camera,
+        target_block: [i32; 3],
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let vp = camera.build_view_projection_matrix();
+        let w = self.config.width as f32;
+        let h = self.config.height as f32;
+
+        let eps = 0.002;
+        let min_b = glam::Vec3::new(
+            target_block[0] as f32 - eps,
+            target_block[1] as f32 - eps,
+            target_block[2] as f32 - eps,
+        );
+        let max_b = glam::Vec3::new(
+            target_block[0] as f32 + 1.0 + eps,
+            target_block[1] as f32 + 1.0 + eps,
+            target_block[2] as f32 + 1.0 + eps,
+        );
+
+        let corners = [
+            glam::Vec3::new(min_b.x, min_b.y, min_b.z),
+            glam::Vec3::new(max_b.x, min_b.y, min_b.z),
+            glam::Vec3::new(max_b.x, max_b.y, min_b.z),
+            glam::Vec3::new(min_b.x, max_b.y, min_b.z),
+            glam::Vec3::new(min_b.x, min_b.y, max_b.z),
+            glam::Vec3::new(max_b.x, min_b.y, max_b.z),
+            glam::Vec3::new(max_b.x, max_b.y, max_b.z),
+            glam::Vec3::new(min_b.x, max_b.y, max_b.z),
+        ];
+
+        let projected: [Option<glam::Vec2>; 8] = corners.map(|c| {
+            let clip = vp * glam::Vec4::new(c.x, c.y, c.z, 1.0);
+            if clip.w > 0.01 {
+                let ndc = clip.truncate() / clip.w;
+                Some(glam::Vec2::new(
+                    (ndc.x * 0.5 + 0.5) * w,
+                    (1.0 - (ndc.y * 0.5 + 0.5)) * h,
+                ))
+            } else {
+                None
+            }
+        });
+
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ];
+
+        let edge_color = [0.08, 0.08, 0.08, 0.92];
+        let thickness = 2.0;
+        for (a, b) in EDGES {
+            if let (Some(p0), Some(p1)) = (projected[a], projected[b]) {
+                Self::push_line_segment_quad(p0, p1, thickness, edge_color, out);
+            }
+        }
+    }
+
     pub fn render(
         &mut self,
         paused: bool,
+        camera: &Camera,
+        target_block: Option<[i32; 3]>,
         gui_root: Option<&GuiElement>,
         cursor_pos: [f32; 2],
     ) -> Result<(), wgpu::SurfaceError> {
@@ -286,7 +512,12 @@ impl Renderer {
         self.queue.write_buffer(&self.overlay_buffer, 0, bytemuck::bytes_of(&uniform));
 
         let mut gui_instances = Vec::new();
-        if paused && let Some(root) = gui_root {
+        if !paused {
+            self.push_crosshair_quads(&mut gui_instances);
+            if let Some(tb) = target_block {
+                self.push_target_block_highlight_quads(camera, tb, &mut gui_instances);
+            }
+        } else if let Some(root) = gui_root {
             Self::collect_gui_quads(root, cursor_pos, &mut gui_instances);
         }
 
@@ -323,14 +554,19 @@ impl Renderer {
             });
 
             render_pass.set_pipeline(&self.render_pipeline);
-            render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            // render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.texture_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
+            for cm in self.chunk_meshes.values() {
+                if cm.num_indices > 0 {
+                    render_pass.set_bind_group(0, &cm.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, cm.vertex_buffer.slice(..));
+                    render_pass.set_index_buffer(cm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    render_pass.draw_indexed(0..cm.num_indices, 0, 0..1);
+                }
+            }
         }
 
-        if paused && !gui_instances.is_empty(){
+        if !gui_instances.is_empty(){
             let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("GUI Instance Buffer"),
                 contents: bytemuck::cast_slice(&gui_instances),

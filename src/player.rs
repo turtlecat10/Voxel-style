@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use winit::keyboard::KeyCode;
 
 use crate::camera::Camera;
-use crate::voxel::{Block, Chunk};
+use crate::voxel::{Block, World};
 
 pub const PLAYER_WIDTH: f32 = 0.7;
 pub const PLAYER_DEPTH: f32 = 0.7;
@@ -60,7 +60,7 @@ impl Player {
         ).normalize()
     }
 
-    pub fn raycast_target_block(&self, chunk: &Chunk, max_distance: f32) -> Option<(usize, usize, usize)> {
+    pub fn raycast_target_block(&self, world: &World, max_distance: f32) -> Option<(i32, i32, i32)> {
         let origin = self.position + Vec3::new(0.0, PLAYER_EYE_HEIGHT, 0.0);
         let dir = self.look_dir();
 
@@ -102,8 +102,8 @@ impl Player {
 
         let mut dist = 0.0;
         loop {
-            if let Some(block) = chunk.get_block(x, y, z) && block != Block::air() && block.is_solid() && x >= 0 && y >= 0 && z >= 0 {
-                return Some((x as usize, y as usize, z as usize));
+            if let Some(block) = world.get_block(x, y, z) && block != Block::air() && block.is_solid() {
+                return Some((x, y, z));
             }
 
             if t_max_x < t_max_y {
@@ -142,7 +142,7 @@ impl Player {
         None
     }
 
-    pub fn tick(&mut self, keys: &HashSet<KeyCode>, chunk: &Chunk, dt: f32) {
+    pub fn tick(&mut self, keys: &HashSet<KeyCode>, world: &World, dt: f32) {
         let forward = Vec3::new(self.yaw.cos(), 0.0, self.yaw.sin()).normalize_or_zero();
         let right = forward.cross(Vec3::Y).normalize_or_zero();
 
@@ -173,9 +173,9 @@ impl Player {
 
         self.velocity.y -= self.gravity * dt;
 
-        self.move_x(self.velocity.x * dt, chunk);
-        self.move_z(self.velocity.z * dt, chunk);
-        self.move_y(self.velocity.y * dt, chunk);
+        self.move_x(self.velocity.x * dt, world);
+        self.move_z(self.velocity.z * dt, world);
+        self.move_y(self.velocity.y * dt, world);
     }
 
     fn half_w(&self) -> f32 {
@@ -186,7 +186,7 @@ impl Player {
         PLAYER_DEPTH * 0.5
     }
 
-    fn overlaps_blocks(&self, pos: Vec3, chunk: &Chunk) -> bool {
+    fn overlaps_blocks(&self, pos: Vec3, world: &World) -> bool {
         let min_x = (pos.x - self.half_w()).floor() as i32;
         let max_x = (pos.x + self.half_w() - 1e-4).floor() as i32;
         let min_y = pos.y.floor() as i32;
@@ -197,7 +197,7 @@ impl Player {
         for x in min_x..=max_x {
             for y in min_y..=max_y {
                 for z in min_z..=max_z {
-                    if chunk.is_solid_at(x, y, z) {
+                    if world.is_solid_at(x, y, z) {
                         return true;
                     }
                 }
@@ -206,37 +206,37 @@ impl Player {
         false
     }
 
-    fn move_x(&mut self, dx: f32, chunk: &Chunk) {
+    fn move_x(&mut self, dx: f32, world: &World) {
         if dx == 0.0 {
             return;
         }
         let mut next = self.position;
         next.x += dx;
-        if !self.overlaps_blocks(next, chunk){
+        if !self.overlaps_blocks(next, world){
             self.position.x = next.x;
         } else {
             self.velocity.x = 0.0;
         }
     }
 
-    fn move_z(&mut self, dz: f32, chunk: &Chunk) {
+    fn move_z(&mut self, dz: f32, world: &World) {
         if dz == 0.0 {
             return;
         }
         let mut next = self.position;
         next.z += dz;
-        if !self.overlaps_blocks(next, chunk) {
+        if !self.overlaps_blocks(next, world) {
             self.position.z = next.z;
         } else {
             self.velocity.z = 0.0;
         }
     }
 
-    fn move_y(&mut self, dy: f32, chunk: &Chunk) {
+    fn move_y(&mut self, dy: f32, world: &World) {
         let mut next = self.position;
         next.y += dy;
 
-        if !self.overlaps_blocks(next, chunk) {
+        if !self.overlaps_blocks(next, world) {
             self.position.y = next.y;
             self.on_ground = false;
         } else {

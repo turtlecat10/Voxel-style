@@ -34,7 +34,7 @@ impl Camera {
         ).normalize();
 
         let view = Mat4::look_to_rh(self.position, forward, Vec3::Y);
-        let proj = Mat4::perspective_rh(self.fov_degrees.to_radians(), self.aspect, 0.1, 200.0);
+        let proj = Mat4::perspective_rh(self.fov_degrees.to_radians(), self.aspect, 0.1, 400.0);
         proj * view
     }
 

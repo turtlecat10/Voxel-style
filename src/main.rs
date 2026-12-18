@@ -5,7 +5,7 @@ mod player;
 mod renderer;
 mod voxel;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -20,15 +20,15 @@ use gui::{GuiAction, GuiState};
 use mesher::ChunkMeshCache;
 use player::{Player, TICK_DT};
 use renderer::Renderer;
-use voxel::{Block, Chunk};
+use voxel::{Block, World};
 
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    chunk: Chunk,
-    mesh_cache: ChunkMeshCache,
+    world: World,
+    mesh_caches: HashMap<(i32, i32), ChunkMeshCache>,
     gui: GuiState,
-    player:Player,
+    player:Player,  
     camera: Camera,
     pressed_keys: HashSet<KeyCode>,
     last_time: Instant,
@@ -38,8 +38,12 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let chunk = Chunk::new_terrain();
-        let player = Player::new(chunk.find_spawn_pos());
+        let mut world = World::new();
+        world.sync_around_pos(glam::Vec3::new(0.5, 10.0, 0.5));
+        let spawn = world.find_spawn_pos();
+        world.sync_around_pos(spawn);
+        let player = Player::new(spawn);
+        let mesh_caches = world.chunks.keys().map(|&k| (k, ChunkMeshCache::new())).collect();
         let mut camera = Camera::new(16.0 / 9.0);
         player.sync_camera(&mut camera);
         let gui = GuiState::build_pause_menu(1280.0, 720.0, camera.fov_degrees);
@@ -47,8 +51,8 @@ impl App {
         Self {
             window: None,
             renderer: None,
-            chunk,
-            mesh_cache: ChunkMeshCache::new(),
+            world,
+            mesh_caches,
             gui,
             player,
             camera,
@@ -105,13 +109,54 @@ impl App {
         }
     }
 
-    fn refresh_chunk_mesh_if_dirty(&mut self) {
-        if self.chunk.needs_remesh {
-            let (vertices, indices) = self.mesh_cache.update_and_build(&self.chunk);
+    fn sync_chunks_around_player(&mut self) {
+        let (loaded, unloaded) = self.world.sync_around_pos(self.player.position);
+        if loaded.is_empty() && unloaded.is_empty() {
+            return;
+        }
+
+        for coord in unloaded {
+            self.mesh_caches.remove(&coord);
             if let Some(renderer) = &mut self.renderer {
-                renderer.update_mesh(&vertices, &indices);
+                renderer.remove_chunk_mesh(coord);
             }
-            self.chunk.clear_dirty_tracking();
+        }
+
+        for coord in loaded {
+            self.mesh_caches.insert(coord, ChunkMeshCache::new());
+            if let Some(chunk) = self.world.chunks.get_mut(&coord) {
+                let origin = chunk.world_origin();
+                let cache = self.mesh_caches.get_mut(&coord).unwrap();
+                let (vertices, indices) = cache.update_and_build(chunk);
+                chunk.clear_dirty_tracking();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.insert_or_update_chunk_mesh(
+                        coord,
+                        [origin.x, origin.y, origin.z],
+                        &vertices,
+                        &indices,
+                    );
+                }
+            }
+        }
+    }
+
+    fn refresh_chunk_mesh_if_dirty(&mut self) {
+        for (&coord, chunk) in self.world.chunks.iter_mut() {
+            if chunk.needs_remesh {
+                let origin = chunk.world_origin();
+                let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
+                let (vertices, indices) = cache.update_and_build(chunk);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.insert_or_update_chunk_mesh(
+                        coord,
+                        [origin.x, origin.y, origin.z],
+                        &vertices,
+                        &indices,
+                    );
+                }
+                chunk.clear_dirty_tracking();
+            }
         }
     }
 
@@ -127,12 +172,13 @@ impl App {
         self.tick_accumulator += frame_dt;
         let mut ran_tick = false;
         while self.tick_accumulator >= TICK_DT {
-            self.player.tick(&self.pressed_keys, &self.chunk, TICK_DT);
+            self.player.tick(&self.pressed_keys, &self.world, TICK_DT);
             self.tick_accumulator -= TICK_DT;
             ran_tick = true;
         }
 
         if ran_tick {
+            self.sync_chunks_around_player();
             self.player.sync_camera(&mut self.camera);
             if let Some(renderer) = &self.renderer {
                 renderer.update_camera(&self.camera);
@@ -149,13 +195,17 @@ impl ApplicationHandler for App {
             let size = window.inner_size();
             self.camera.aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
 
-            // let chunk = Chunk::new_terrain();
-            let (vertices, indices) = self.mesh_cache.update_and_build(&self.chunk);
-            self.chunk.clear_dirty_tracking();
+            let mut chunks_data = Vec::with_capacity(self.world.chunks.len());
+            for (&coord, chunk) in self.world.chunks.iter_mut() {
+                let origin = chunk.world_origin();
+                let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
+                let (vertices, indices) = cache.update_and_build(chunk);
+                chunk.clear_dirty_tracking();
+                chunks_data.push((coord, [origin.x, origin.y, origin.z], vertices, indices));
+            }
             let renderer = pollster::block_on(Renderer::new(
                 window.clone(),
-                &vertices,
-                &indices,
+                &chunks_data,
                 &self.camera,
             ));
 
@@ -223,8 +273,8 @@ impl ApplicationHandler for App {
                             if let Some(action) = self.gui.on_mouse_press(pos[0], pos[1]) {
                                 self.apply_gui_action(action);
                             }
-                        } else if let Some((bx, by, bz)) = self.player.raycast_target_block(&self.chunk, 6.0) {
-                            self.chunk.set_block(bx, by, bz, Block::air());
+                        } else if let Some((bx, by, bz)) = self.player.raycast_target_block(&self.world, 6.0) {
+                            self.world.set_block(bx, by, bz, Block::air());
                             self.refresh_chunk_mesh_if_dirty();
                         }
                     }
@@ -261,8 +311,15 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.advance_ticks();
+                let target_block = self.player.raycast_target_block(&self.world, 6.0).map(|(x, y, z)| [x, y, z]);
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window){
-                    match renderer.render(self.paused, Some(&self.gui.root), self.gui.cursor_pos) {
+                    match renderer.render(
+                        self.paused,
+                        &self.camera,
+                        target_block,
+                        Some(&self.gui.root),
+                        self.gui.cursor_pos,
+                    ) {
                         Ok(_) => {}
                         Err(wgpu::SurfaceError::Lost) => {
                             let size = window.inner_size();

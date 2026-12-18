@@ -1,7 +1,10 @@
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+use std::collections::HashMap;
 
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNK_SIZE_PADDED: usize = 18;
+pub const RENDER_RADIUS: i32 = 10;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -73,17 +76,24 @@ impl VoxelVertex {
 }
 
 pub struct Chunk {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
     pub blocks: [[[Block; CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE],
     pub needs_remesh: bool,
     pub dirty_blocks: [[[bool; CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE],
 }
 
 impl Chunk {
-    pub fn new_terrain() -> Self {
+    pub fn new_terrain(chunk_x: i32, chunk_z: i32) -> Self {
         let mut blocks = [[[Block::air(); CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE];
+        let base_wx = chunk_x * CHUNK_SIZE as i32;
+        let base_wz = chunk_z * CHUNK_SIZE as i32;
+
         for x in 0..CHUNK_SIZE {
             for z in 0..CHUNK_SIZE {
-                let height = ((x as f32 * 0.3).sin() * 3.0 + (z as f32 * 0.3).cos() * 3.0 + 8.0) as usize;
+                let wx = (base_wx + x as i32) as f32;
+                let wz = (base_wz + z as i32) as f32;
+                let height = ((wx as f32 * 0.3).sin() * 3.0 + (wz as f32 * 0.3).cos() * 3.0 + 8.0).clamp(1.0, (CHUNK_SIZE - 1) as f32) as usize;
                 for y in 0..height.min(CHUNK_SIZE){
                     blocks[x][y][z] = if y == height - 1 {
                         Block::grass()
@@ -96,10 +106,20 @@ impl Chunk {
             }
         }
         Self {
+            chunk_x, 
+            chunk_z,
             blocks,
             needs_remesh: true,
             dirty_blocks: [[[true; CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE],
         }
+    }
+
+    pub fn world_origin(&self) -> glam::Vec3 {
+        glam::Vec3::new(
+            (self.chunk_x * CHUNK_SIZE as i32) as f32,
+            0.0,
+            (self.chunk_z * CHUNK_SIZE as i32) as f32,
+        )
     }
 
     pub fn mark_block_and_neighbors_dirty(&mut self, x: i32, y: i32, z: i32) {
@@ -160,15 +180,112 @@ impl Chunk {
         }
         self.blocks[ux][uy][uz].is_solid()
     }
+}
 
-    pub fn find_spawn_pos(&self) -> glam::Vec3 {
-        let x = CHUNK_SIZE / 2;
-        let z = CHUNK_SIZE / 2;
-        for y in (0..CHUNK_SIZE).rev() {
-            if self.blocks[x][y][z].is_solid() {
-                return glam::Vec3::new(x as f32 + 0.5, (y + 1) as f32 + 0.01, z as f32 + 0.5);
+pub struct World {
+    pub chunks: HashMap<(i32, i32), Chunk>,
+    pub center_chunk: Option<(i32, i32)>,
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self {
+            chunks: HashMap::new(),
+            center_chunk: None,
+        }
+    }
+
+    pub fn world_pos_to_chunk_coords(pos: Vec3) -> (i32, i32) {
+        let wx = pos.x.floor() as i32;
+        let wz = pos.z.floor() as i32;
+        (
+            wx.div_euclid(CHUNK_SIZE as i32),
+            wz.div_euclid(CHUNK_SIZE as i32),
+        )
+    }
+
+    pub fn sync_around_pos(&mut self, pos: Vec3) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
+        let (pcx, pcz) = Self::world_pos_to_chunk_coords(pos);
+        if self.center_chunk == Some((pcx, pcz)) && !self.chunks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.center_chunk = Some((pcx, pcz));
+
+        let min_x = pcx - RENDER_RADIUS;
+        let max_x = pcx + RENDER_RADIUS;
+        let min_z = pcz - RENDER_RADIUS;
+        let max_z = pcz + RENDER_RADIUS;
+
+        let mut unloaded = Vec::new();
+        self.chunks.retain(|&(cx, cz), _| {
+            let keep = cz >= min_x && cx <= max_x && cz >= min_z && cz <= max_z;
+            if !keep {
+                unloaded.push((cx, cz));
+            }
+            keep
+        });
+
+        let mut loaded = Vec::new();
+        for cz in min_z..=max_z {
+            for cx in min_x..=max_x {
+                if !self.chunks.contains_key(&(cx, cz)) {
+                    self.chunks.insert((cx, cz), Chunk::new_terrain(cx, cz));
+                    loaded.push((cx, cz));
+                }
             }
         }
-        glam::Vec3::new(8.0, 12.0, 8.0)
+        (loaded, unloaded)
+    }
+
+    pub fn world_to_chunk_and_local(wx: i32, wy: i32, wz: i32) -> Option<((i32, i32), usize, usize, usize)> {
+        if wy < 0 || wy >= CHUNK_SIZE as i32 {
+            return None;
+        }
+        let cx = wx.div_euclid(CHUNK_SIZE as i32);
+        let cz = wz.div_euclid(CHUNK_SIZE as i32);
+        let lx = wx.rem_euclid(CHUNK_SIZE as i32) as usize;
+        let ly = wy as usize;
+        let lz = wz.rem_euclid(CHUNK_SIZE as i32) as usize;
+
+        Some(((cx, cz), lx, ly, lz))
+    }
+
+    pub fn get_block(&self, wx: i32, wy: i32, wz: i32) -> Option<Block> {
+        let (key, lx, ly, lz) = Self::world_to_chunk_and_local(wx, wy, wz)?;
+        self.chunks.get(&key).map(|c| c.blocks[lx][ly][lz])
+    }
+
+    pub fn is_solid_at(&self, wx: i32, wy: i32, wz: i32) -> bool {
+        self.get_block(wx, wy, wz).is_some_and(|b| b.is_solid())
+    }
+
+    pub fn set_block(&mut self, wx: i32, wy: i32, wz: i32, block: Block) {
+        let Some((key, lx, ly, lz)) = Self::world_to_chunk_and_local(wx, wy, wz) else {
+            return;
+        };
+        if let Some(chunk) = self.chunks.get_mut(&key) {
+            chunk.set_block(lx, ly, lz, block);
+        }
+
+        let neighbor_offsets: [(i32, i32, i32); 6] = [
+            (1, 0, 0), (-1, 0, 0),
+            (0, 1, 0), (0, -1, 0),
+            (0, 0, 1), (0, 0, -1),
+        ];
+        for (dx, dy, dz) in neighbor_offsets {
+            if let Some((n_key, nlx, nly, nlz)) = Self::world_to_chunk_and_local(wx + dx, wy + dy, wz + dz) && n_key != key && let Some(n_chunk) = self.chunks.get_mut(&n_key) {
+                n_chunk.dirty_blocks[nlx][nly][nlz] = true;
+                n_chunk.needs_remesh =  true;
+            }
+        }
+    }
+
+    pub fn find_spawn_pos(&self) -> glam::Vec3 {
+        for y in (0..CHUNK_SIZE as i32).rev() {
+            if self.is_solid_at(0, y, 0) {
+                return glam::Vec3::new(0.5, (y + 1) as f32 + 0.01, 0.5);
+            }
+        }
+        glam::Vec3::new(0.5, 12.0, 0.5)
     }
 }
