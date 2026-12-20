@@ -4,8 +4,8 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::camera::Camera;
-use crate::gui::{GuiElement, Rect};
-use crate::voxel::VoxelVertex;
+use crate::gui::{GuiElement, GuiLabel, GuiTextField, Rect};
+use crate::voxel::{VoxelVertex, World};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod,  bytemuck::Zeroable)]
@@ -52,6 +52,8 @@ pub struct Renderer {
     overlay_bind_group: wgpu::BindGroup,
     gui_quad_vertex_buffer: wgpu::Buffer,
     gui_quad_index_buffer: wgpu::Buffer,
+    gui_instance_buffer: Option<wgpu::Buffer>,
+    gui_instance_capacity: usize,
     chunk_meshes: HashMap<(i32, i32), ChunkMeshGpu>,
 }
 
@@ -120,15 +122,6 @@ impl Renderer {
             ],
             label: Some("chunk_bind_group_layout"),
         });
-
-        // let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        //     layout: &camera_bind_group_layout,
-        //     entries: &[wgpu::BindGroupEntry {
-        //         binding: 0,
-        //         resource: camera_buffer.as_entire_binding(),
-        //     }],
-        //     label: Some("camera_bind_group"),
-        // });
 
         let (texture_bind_group_layout, texture_bind_group) = Self::create_texture_array(&device, &queue);
 
@@ -217,6 +210,8 @@ impl Renderer {
             overlay_bind_group,
             gui_quad_vertex_buffer,
             gui_quad_index_buffer,
+            gui_instance_buffer: None,
+            gui_instance_capacity: 0,
             chunk_meshes,
         }
     }
@@ -329,21 +324,167 @@ impl Renderer {
         self.chunk_meshes.remove(&coord);
     }
 
-    // pub fn update_chunk_mesh(&mut self, chunk_idx: usize, vertices: &[VoxelVertex], indices: &[u32]) {
-    //     if let Some(cm) = self.chunk_meshes.get_mut(chunk_idx) {
-    //         cm.vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-    //             label: Some("Vertex Buffer"),
-    //             contents: bytemuck::cast_slice(vertices),
-    //             usage: wgpu::BufferUsages::VERTEX,
-    //         });
-    //         cm.index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-    //             label: Some("Index Buffer"),
-    //             contents: bytemuck::cast_slice(indices),
-    //             usage: wgpu::BufferUsages::INDEX,
-    //         });
-    //         cm.num_indices = indices.len() as u32;
-    //     }
-    // }
+    fn glyph_rows(ch: char) -> [u8; 7] {
+        match ch.to_ascii_uppercase() {
+            'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+            'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+            'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+            'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+            'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+            'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+            'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+            'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+            'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+            'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+            'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+            'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+            'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+            'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+
+            '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+            '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+            '3' => [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110],
+            '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+            '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+            '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+            '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+            '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+            '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+
+            ' ' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+            '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+            '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+            ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
+            '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
+            '/' => [0b00001, 0b00010, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+            ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+            ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+            
+            _ => [0b11111, 0b10001, 0b10101, 0b10101, 0b10101, 0b10001, 0b11111],
+        }
+    }
+
+    fn push_text_in_bounds(
+        text: &str,
+        bounds: Rect,
+        x: f32,
+        y: f32,
+        scale: f32,
+        color: [f32; 4],
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let char_w = 5.0 * scale;
+        let advance = 6.0 * scale;
+        let mut cursor_x = x;
+
+        for ch in text.chars() {
+            if cursor_x + char_w > bounds.x + bounds.w {
+                break;
+            }
+            let rows = Self::glyph_rows(ch);
+            for (r, bits) in rows.iter().enumerate() {
+                for c in 0..5 {
+                    if ((bits >> (4 -c)) & 1) == 1 {
+                        let px = cursor_x + c as f32 * scale;
+                        let py = y + r as f32 * scale;
+                        if px >= bounds.x && py >= bounds.y && px + scale <= bounds.x + bounds.w && py + scale <= bounds.y + bounds.h {
+                            out.push(GuiQuadInstance {
+                                rect: [px, py, scale, scale],
+                                color,
+                            });
+                        }
+                    }
+                }
+            }
+            cursor_x += advance;
+        }
+    }
+
+    fn push_centered_text(
+        text: &str,
+        bounds: Rect,
+        scale: f32,
+        color: [f32; 4],
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let count = text.chars().count() as f32;
+        if count <= 0.0 {
+            return;
+        }
+        let text_w = (count * 6.0 - 1.0) * scale;
+        let text_h = 7.0 * scale;
+        let start_x = bounds.x + (bounds.w - text_w) * 0.5;
+        let start_y = bounds.y + (bounds.h - text_h) * 0.5;
+        Self::push_text_in_bounds(text, bounds, start_x, start_y, scale, color, out);
+    }
+
+    fn push_label_quads(lbl: &GuiLabel, out: &mut Vec<GuiQuadInstance>) {
+        if lbl.centered {
+            Self::push_centered_text(&lbl.text, lbl.rect, lbl.scale, lbl.color, out);
+        } else {
+            let text_h = 7.0 * lbl.scale;
+            let start_y = lbl.rect.y + (lbl.rect.h - text_h) * 0.5;
+            Self::push_text_in_bounds(&lbl.text, lbl.rect, lbl.rect.x, start_y, lbl.scale, lbl.color, out);
+        }
+    }
+
+    fn push_text_field_quads(tf: &GuiTextField, out: &mut Vec<GuiQuadInstance>) {
+        let bg = if tf.focused {
+            tf.focused_bg_color
+        } else {
+            tf.bg_color
+        };
+        out.push(GuiQuadInstance {
+            rect: [tf.rect.x, tf.rect.y, tf.rect.w, tf.rect.w],
+            color: bg,
+        });
+
+        let bw = 1.5;
+        out.push(GuiQuadInstance {
+            rect: [tf.rect.x, tf.rect.y, tf.rect.w, bw],
+            color: tf.border_color,
+        });
+        out.push(GuiQuadInstance {
+            rect: [tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw],
+            color: tf.border_color,
+        });
+        out.push(GuiQuadInstance {
+            rect: [tf.rect.x, tf.rect.y, bw, tf.rect.h],
+            color: tf.border_color,
+        });
+        out.push(GuiQuadInstance {
+            rect: [tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h],
+            color: tf.border_color,
+        });
+
+        let scale = 2.0;
+        let pad_x = 8.0;
+        let text_h = 7.0 * scale;
+        let ty = tf.rect.y + (tf.rect.h - text_h) * 0.5;
+        let inner = Rect::new(tf.rect.x + pad_x, tf.rect.y + 2.0, (tf.rect.w - pad_x * 2.0).max(0.0), (tf.rect.h - 4.0).max(0.0),);
+
+        if tf.text.is_empty() {
+            Self::push_text_in_bounds(&tf.placeholder, inner, inner.x, ty, scale, tf.placeholder_color, out);
+        } else {
+            Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out);
+        }
+    }
 
     fn collect_gui_quads(el: &GuiElement, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>) {
         match el {
@@ -388,6 +529,12 @@ impl Renderer {
                     color: slider.knob_color,
                 });
             }
+            GuiElement::TextField(tf) => {
+                Self::push_text_field_quads(tf, out);
+            }
+            GuiElement::Label(lbl) => {
+                Self::push_label_quads(lbl, out);
+            }
         }
     }
 
@@ -409,36 +556,86 @@ impl Renderer {
         });
     }
 
-    fn push_line_segment_quad(
-        p0: glam::Vec2,
-        p1: glam::Vec2,
-        thickness: f32,
-        color: [f32; 4],
-        out: &mut Vec<GuiQuadInstance>,
-    ) {
-        let delta = p1 - p0;
-        let len = delta.length();
-        if len < 0.5 {
-            return;
+    fn is_point_occluded_by_other_block(
+        cam_pos: glam::Vec3,
+        point: glam::Vec3,
+        target_block: [i32; 3],
+        world: &World,
+    ) -> bool {
+        let to_pt = point - cam_pos;
+        let dist = to_pt.length();
+        if dist < 0.05 {
+            return false;
         }
-        let steps = (len / 4.0).ceil().clamp(1.0, 256.0) as usize;
-        for i in 0..steps { 
-            let t = (i as f32 + 0.5) / steps as f32;
-            let pt = p0 + delta * t;
-            out.push(GuiQuadInstance {
-                rect: [
-                    pt.x - thickness * 0.5,
-                    pt.y - thickness * 0.5,
-                    thickness,
-                    thickness,
-                ],
-                color,
-            });
+        let dir = to_pt / dist;
+        let step_size = 0.08_f32.min(dist * 0.25).max(0.02);
+        let max_travel = (dist - 0.03).max(0.0);
+        let mut t = 0.05;
+        while t < max_travel {
+            let sample = cam_pos + dir * t;
+            let bx = sample.x.floor() as i32;
+            let by = sample.y.floor() as i32;
+            let bz = sample.z.floor() as i32;
+            if [bx, by, bz] != target_block && world.is_solid_at(bx, by, bz) {
+                return true;
+            }
+            t += step_size;
         }
+        false
     }
 
+    // fn push_line_segment_quad(
+    //     p0: glam::Vec2,
+    //     p1: glam::Vec2,
+    //     thickness: f32,
+    //     color: [f32; 4],
+    //     out: &mut Vec<GuiQuadInstance>,
+    // ) {
+    //     let delta = p1 - p0;
+    //     let len = delta.length();
+    //     if len < 0.5 {
+    //         return;
+    //     }
+    //     // let steps = (len / 4.0).ceil().clamp(1.0, 256.0) as usize;
+    //     // for i in 0..steps { 
+    //     //     let t = (i as f32 + 0.5) / steps as f32;
+    //     //     let pt = p0 + delta * t;
+    //     //     out.push(GuiQuadInstance {
+    //     //         rect: [
+    //     //             pt.x - thickness * 0.5,
+    //     //             pt.y - thickness * 0.5,
+    //     //             thickness,
+    //     //             thickness,
+    //     //         ],
+    //     //         color,
+    //     //     });
+    //     // }
+
+    //     let perp = glam::Vec2::new(-delta.y, delta.x) / len * (thickness * 0.5);
+    //     let a = p0 + perp;
+    //     let b = p1 + perp;
+    //     let c = p1 - perp;
+    //     let d = p0 - perp;
+    //     let min_x = a.x.min(b.x).min(c.x).min(d.x);
+    //     let min_y = a.y.min(b.y).min(c.y).min(d.y);
+    //     let max_x = a.x.max(b.x).max(c.x).max(d.x);
+    //     let max_y = a.y.max(b.y).max(c.y).max(d.y);
+
+    //     out.push(GuiQuadInstance {
+    //         rect: [
+    //             min_x,
+    //             min_y,
+    //             (max_x - min_x).max(thickness),
+    //             (max_y - min_y).max(thickness),
+    //         ],
+    //         color,
+    //     });
+    // }
+
     fn push_target_block_highlight_quads(
-        &self, camera: &Camera,
+        &self, 
+        camera: &Camera,
+        world: &World,
         target_block: [i32; 3],
         out: &mut Vec<GuiQuadInstance>,
     ) {
@@ -458,6 +655,9 @@ impl Renderer {
             target_block[2] as f32 + 1.0 + eps,
         );
 
+        let center = (min_b + max_b) * 0.5;
+        let half = (max_b - min_b) * 0.5;
+
         let corners = [
             glam::Vec3::new(min_b.x, min_b.y, min_b.z),
             glam::Vec3::new(max_b.x, min_b.y, min_b.z),
@@ -469,8 +669,27 @@ impl Renderer {
             glam::Vec3::new(min_b.x, max_b.y, max_b.z),
         ];
 
-        let projected: [Option<glam::Vec2>; 8] = corners.map(|c| {
-            let clip = vp * glam::Vec4::new(c.x, c.y, c.z, 1.0);
+        let faces: [(glam::Vec3, glam::Vec3, [usize; 4]); 6] = [
+            (center + glam::Vec3::Y * half.y, glam::Vec3::Y, [2, 6, 10, 11]),
+            (center - glam::Vec3::Y * half.y, -glam::Vec3::Y, [0, 4, 8, 9]),
+            (center + glam::Vec3::X * half.x, glam::Vec3::X, [1, 5, 9, 10]),
+            (center - glam::Vec3::X * half.x, -glam::Vec3::X, [3, 7, 8, 11]),
+            (center + glam::Vec3::Z * half.z, glam::Vec3::Z, [4, 5, 6, 7]),
+            (center - glam::Vec3::Z * half.z, -glam::Vec3::Z, [0, 1, 2, 3]),
+        ];
+
+        let mut visible_edge_mask = [false; 12];
+        for (face_center, normal, edge_ids) in faces {
+            let to_cam = camera.position - face_center;
+            if to_cam.dot(normal) > 0.0 {
+                for &eid in &edge_ids {
+                    visible_edge_mask[eid] = true;
+                }
+            }
+        }
+
+        let project = |p: glam::Vec3| -> Option<glam::Vec2> {
+            let clip = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
             if clip.w > 0.01 {
                 let ndc = clip.truncate() / clip.w;
                 Some(glam::Vec2::new(
@@ -480,7 +699,7 @@ impl Renderer {
             } else {
                 None
             }
-        });
+        };
 
         const EDGES: [(usize, usize); 12] = [
             (0, 1), (1, 2), (2, 3), (3, 0),
@@ -490,9 +709,46 @@ impl Renderer {
 
         let edge_color = [0.08, 0.08, 0.08, 0.92];
         let thickness = 2.0;
-        for (a, b) in EDGES {
-            if let (Some(p0), Some(p1)) = (projected[a], projected[b]) {
-                Self::push_line_segment_quad(p0, p1, thickness, edge_color, out);
+        let sub_steps = 24usize;
+
+        for (idx, (a, b)) in EDGES.iter().enumerate() {
+            if !visible_edge_mask[idx] {
+                continue;
+            }
+            let p0_3d = corners[*a];
+            let p1_3d = corners[*b];
+
+            for s in 0..sub_steps {
+                let t0 = s as f32 / sub_steps as f32;
+                let t1 = (s + 1) as f32 / sub_steps as f32;
+                let tm = (t0 + t1) * 0.5;;
+                let world_min = p0_3d.lerp(p1_3d, tm);
+
+                if Self::is_point_occluded_by_other_block(camera.position, world_min, target_block, world) {
+                    continue;
+                }
+
+                if let (Some(s0), Some(s1)) = (project(p0_3d.lerp(p1_3d, t0)), project(p0_3d.lerp(p1_3d, t1))) {
+                    let delta = s1 - s0;
+                    let len = delta.length();
+                    if len >= 0.25 {
+                        let perp = glam::Vec2::new(-delta.y, delta.x) / len * (thickness * 0.5);
+                        let pts = [s0 + perp, s1 + perp, s1 - perp, s0 - perp];
+                        let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                        let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                        let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                        let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                        out.push(GuiQuadInstance {
+                            rect: [
+                                min_x,
+                                min_y,
+                                (max_x - min_x).max(thickness),
+                                (max_y - min_y).max(thickness),
+                            ],
+                            color: edge_color,
+                        });
+                    }
+                }
             }
         }
     }
@@ -501,6 +757,7 @@ impl Renderer {
         &mut self,
         paused: bool,
         camera: &Camera,
+        world: &World,
         target_block: Option<[i32; 3]>,
         gui_root: Option<&GuiElement>,
         cursor_pos: [f32; 2],
@@ -515,7 +772,7 @@ impl Renderer {
         if !paused {
             self.push_crosshair_quads(&mut gui_instances);
             if let Some(tb) = target_block {
-                self.push_target_block_highlight_quads(camera, tb, &mut gui_instances);
+                self.push_target_block_highlight_quads(camera, world, tb, &mut gui_instances);
             }
         } else if let Some(root) = gui_root {
             Self::collect_gui_quads(root, cursor_pos, &mut gui_instances);
@@ -567,33 +824,46 @@ impl Renderer {
         }
 
         if !gui_instances.is_empty(){
-            let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("GUI Instance Buffer"),
-                contents: bytemuck::cast_slice(&gui_instances),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
+            // let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            //     label: Some("GUI Instance Buffer"),
+            //     contents: bytemuck::cast_slice(&gui_instances),
+            //     usage: wgpu::BufferUsages::VERTEX,
+            // });
+            if self.gui_instance_capacity < gui_instances.len() {
+                let new_cap = gui_instances.len().next_power_of_two().max(64);
+                self.gui_instance_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("GUI Instance Buffer"),
+                    size: (new_cap * std::mem::size_of::<GuiQuadInstance>()) as wgpu::BufferAddress,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.gui_instance_capacity = new_cap;
+            }
 
-            let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Pause Overlay Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            if let Some(instance_buffer) = &self.gui_instance_buffer {
+                self.queue.write_buffer(instance_buffer, 0, bytemuck::cast_slice(&gui_instances));
+                let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Pause Overlay Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
 
-            overlay_pass.set_pipeline(&self.overlay_pipeline);
-            overlay_pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-            overlay_pass.set_vertex_buffer(0, self.gui_quad_vertex_buffer.slice(..));
-            overlay_pass.set_vertex_buffer(1, instance_buffer.slice(..));
-            overlay_pass.set_index_buffer(self.gui_quad_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            overlay_pass.draw_indexed(0..6, 0, 0..gui_instances.len() as u32);
+                overlay_pass.set_pipeline(&self.overlay_pipeline);
+                overlay_pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                overlay_pass.set_vertex_buffer(0, self.gui_quad_vertex_buffer.slice(..));
+                overlay_pass.set_vertex_buffer(1, instance_buffer.slice(..));
+                overlay_pass.set_index_buffer(self.gui_quad_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                overlay_pass.draw_indexed(0..6, 0, 0..gui_instances.len() as u32);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

@@ -16,11 +16,13 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use camera::Camera;
-use gui::{GuiAction, GuiState};
+use gui::{GuiAction, GuiState, KeybindAction, KeybindConfig};
 use mesher::ChunkMeshCache;
 use player::{Player, TICK_DT};
 use renderer::Renderer;
 use voxel::{Block, World};
+
+const MAX_NEW_CHUNKS_PER_FRAME: usize = 8;
 
 struct App {
     window: Option<Arc<Window>>,
@@ -28,20 +30,22 @@ struct App {
     world: World,
     mesh_caches: HashMap<(i32, i32), ChunkMeshCache>,
     gui: GuiState,
+    keybinds: KeybindConfig,
     player:Player,  
     camera: Camera,
     pressed_keys: HashSet<KeyCode>,
     last_time: Instant,
     tick_accumulator: f32,
     paused: bool,
+    has_pending_chunks: bool,
 }
 
 impl App {
     fn new() -> Self {
         let mut world = World::new();
-        world.sync_around_pos(glam::Vec3::new(0.5, 10.0, 0.5));
+        world.sync_around_pos(glam::Vec3::new(0.5, 10.0, 0.5), None);
         let spawn = world.find_spawn_pos();
-        world.sync_around_pos(spawn);
+        let (_, _, has_pending_chunks) = world.sync_around_pos(spawn, None);
         let player = Player::new(spawn);
         let mesh_caches = world.chunks.keys().map(|&k| (k, ChunkMeshCache::new())).collect();
         let mut camera = Camera::new(16.0 / 9.0);
@@ -54,12 +58,14 @@ impl App {
             world,
             mesh_caches,
             gui,
+            keybinds: KeybindConfig::default(),
             player,
             camera,
             pressed_keys: HashSet::new(),
             last_time: Instant::now(),
             tick_accumulator: 0.0,
             paused: false,
+            has_pending_chunks,
         }
     }
 
@@ -90,7 +96,12 @@ impl App {
         if let Some(window) = &self.window {
             let size = window.inner_size();
             if self.paused {
-                self.gui.relayout(size.width.max(1) as f32, size.height.max(1) as f32);
+                self.gui.relayout_with_keybinds(
+                    size.width.max(1) as f32,
+                    size.height.max(1) as f32,
+                    self.camera.fov_degrees,
+                    &self.keybinds,
+                );
             }
             Self::apply_cursor_state(window, self.paused);
             window.request_redraw();
@@ -106,11 +117,29 @@ impl App {
                     renderer.update_camera(&self.camera);
                 }
             }
+            GuiAction::OpenKeybinds => {
+                self.gui.open_keybinds_menu(self.camera.fov_degrees, &self.keybinds);
+            }
+            GuiAction::OpenPauseMenu => {
+                self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds);
+            }
+            GuiAction::StartRebind(kb_action) => {
+                self.gui.set_listening_action(Some(kb_action), self.camera.fov_degrees, &self.keybinds);
+            }
+            GuiAction::ResetKeybind(kb_action) => {
+                self.keybinds.reset_key(kb_action);
+                if self.gui.listening_action() == Some(kb_action) {
+                    self.gui.set_listening_action(None, self.camera.fov_degrees, &self.keybinds);
+                } else {
+                    self.gui.rebuild(self.camera.fov_degrees, &self.keybinds);
+                }
+            }
         }
     }
 
-    fn sync_chunks_around_player(&mut self) {
-        let (loaded, unloaded) = self.world.sync_around_pos(self.player.position);
+    fn sync_chunks_around_player(&mut self, max_generate: Option<usize>) {
+        let (loaded, unloaded, has_more) = self.world.sync_around_pos(self.player.position, max_generate);
+        self.has_pending_chunks = has_more;
         if loaded.is_empty() && unloaded.is_empty() {
             return;
         }
@@ -178,11 +207,13 @@ impl App {
         }
 
         if ran_tick {
-            self.sync_chunks_around_player();
+            self.sync_chunks_around_player(Some(MAX_NEW_CHUNKS_PER_FRAME));
             self.player.sync_camera(&mut self.camera);
             if let Some(renderer) = &self.renderer {
                 renderer.update_camera(&self.camera);
             }
+        } else if self.has_pending_chunks {
+            self.sync_chunks_around_player(Some(MAX_NEW_CHUNKS_PER_FRAME));
         }
     }
 }
@@ -251,7 +282,7 @@ impl ApplicationHandler for App {
                         renderer.update_camera(&self.camera);
                     }
                 }
-                self.gui.relayout(physical_size.width.max(1) as f32, physical_size.height.max(1) as f32);
+                self.gui.relayout_with_keybinds(physical_size.width.max(1) as f32, physical_size.height.max(1) as f32, self.camera.fov_degrees, &self.keybinds,);
                 if !self.paused && let Some(window) = &self.window {
                     Self::center_cursor(window);
                 }
@@ -288,6 +319,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput {
                 event: 
                     KeyEvent {
+                        logical_key,
                         physical_key: PhysicalKey::Code(code),
                         state,
                         repeat: false,
@@ -295,8 +327,30 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                if code == KeyCode::Escape && state == ElementState::Pressed {
+                if self.paused && self.gui.is_listening_for_key() {
+                    if state == ElementState::Pressed {
+                        if let Some(target_action) = self.gui.listening_action() {
+                            if code != KeyCode::Escape {
+                                self.keybinds.set_key(target_action, code);
+                            }
+                            self.gui.set_listening_action(None, self.camera.fov_degrees, &self.keybinds);
+                        }
+                    }
+                }
+                let pause_key = self.keybinds.key_for(KeybindAction::Pause);
+                if code == pause_key && state == ElementState::Pressed {
                     self.set_paused(!self.paused);
+                    return;
+                }
+
+                if self.paused && self.gui.has_focused_text_field() && state == ElementState::Pressed {
+                    if code == KeyCode::Backspace {
+                        self.gui.on_backspace();
+                    } else if let winit::keyboard::Key::Character(s) = logical_key {
+                        for ch in s.chars() {
+                            self.gui.on_text_input(ch);
+                        }
+                    }
                     return;
                 }
 
@@ -316,6 +370,7 @@ impl ApplicationHandler for App {
                     match renderer.render(
                         self.paused,
                         &self.camera,
+                        &self.world,
                         target_block,
                         Some(&self.gui.root),
                         self.gui.cursor_pos,

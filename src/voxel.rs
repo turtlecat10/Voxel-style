@@ -204,12 +204,12 @@ impl World {
         )
     }
 
-    pub fn sync_around_pos(&mut self, pos: Vec3) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
+    pub fn sync_around_pos(&mut self, pos: Vec3, max_generate: Option<usize>,) -> (Vec<(i32, i32)>, Vec<(i32, i32)>, bool) {
         let (pcx, pcz) = Self::world_pos_to_chunk_coords(pos);
-        if self.center_chunk == Some((pcx, pcz)) && !self.chunks.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        self.center_chunk = Some((pcx, pcz));
+        // if self.center_chunk == Some((pcx, pcz)) && !self.chunks.is_empty() {
+        //     return (Vec::new(), Vec::new());
+        // }
+        // self.center_chunk = Some((pcx, pcz));
 
         let min_x = pcx - RENDER_RADIUS;
         let max_x = pcx + RENDER_RADIUS;
@@ -218,7 +218,7 @@ impl World {
 
         let mut unloaded = Vec::new();
         self.chunks.retain(|&(cx, cz), _| {
-            let keep = cz >= min_x && cx <= max_x && cz >= min_z && cz <= max_z;
+            let keep = cx >= min_x && cx <= max_x && cz >= min_z && cz <= max_z;
             if !keep {
                 unloaded.push((cx, cz));
             }
@@ -226,15 +226,31 @@ impl World {
         });
 
         let mut loaded = Vec::new();
+        let mut generated = 0usize;
+        let mut has_more = false;
+
+        let mut candidates: Vec<(i32, (i32, i32))> = Vec::new(); 
         for cz in min_z..=max_z {
             for cx in min_x..=max_x {
                 if !self.chunks.contains_key(&(cx, cz)) {
-                    self.chunks.insert((cx, cz), Chunk::new_terrain(cx, cz));
-                    loaded.push((cx, cz));
+                    let dist = (cx - pcx).abs().max((cz - pcz).abs());
+                    candidates.push((dist, (cx, cz)));
                 }
             }
         }
-        (loaded, unloaded)
+        candidates.sort_by_key(|&(d, _)| d);
+
+        for (_, (cx, cz)) in candidates {
+            if let Some(limit) = max_generate && generated >= limit {
+                has_more = true;
+                break;
+            }
+            self.chunks.insert((cx, cz), Chunk::new_terrain(cx, cz));
+            loaded.push((cx, cz));
+            generated += 1;
+        }
+
+        (loaded, unloaded, has_more)
     }
 
     pub fn world_to_chunk_and_local(wx: i32, wy: i32, wz: i32) -> Option<((i32, i32), usize, usize, usize)> {
