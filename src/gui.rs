@@ -1,4 +1,8 @@
-use winit::keyboard::KeyCode;
+use std::time::{Duration, Instant};
+
+use crate::keybinds::{keycode_display_name, KeybindAction, Keybinds};
+
+const HOVER_DESCRIPTION_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Rect {
@@ -15,114 +19,6 @@ impl Rect {
 
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum KeybindAction {
-    MoveForward,
-    MoveBackward,
-    MoveLeft,
-    MoveRight,
-    Jump,
-    Pause,
-}
-
-impl KeybindAction {
-    pub const ALL: [Self; 6] = [
-        Self::MoveForward,
-        Self::MoveBackward,
-        Self::MoveLeft,
-        Self::MoveRight,
-        Self::Jump,
-        Self::Pause,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::MoveForward => "MOVE FORWARD",
-            Self::MoveBackward => "MOVE BACKWARD",
-            Self::MoveLeft => "MOVE LEFT",
-            Self::MoveRight => "MOVE RIGHT",
-            Self::Jump => "JUMP",
-            Self::Pause => "PAUSE MENU",
-        }
-    }
-
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::MoveForward => "MOVE FORWARD",
-            Self::MoveBackward => "MOVE BACKWARD",
-            Self::MoveLeft => "STRAFE LEFT",
-            Self::MoveRight => "STRAFE RIGHT",
-            Self::Jump => "LEAP UPWARD",
-            Self::Pause => "OPEN OR CLOSE PAUSE MENU",
-        }
-    }
-
-    pub const fn default_key(self) -> KeyCode {
-        match self {
-            Self::MoveForward => KeyCode::KeyW,
-            Self::MoveBackward => KeyCode::KeyS,
-            Self::MoveLeft => KeyCode::KeyA,
-            Self::MoveRight => KeyCode::KeyD,
-            Self::Jump => KeyCode::Space,
-            Self::Pause => KeyCode::Escape,
-        }
-    }
-}
-
-pub fn keycode_display_name(code: KeyCode) -> String {
-    match code {
-        KeyCode::Space => "SPACE".to_string(),
-        KeyCode::Escape => "ESC".to_string(),
-        KeyCode::ShiftLeft => "L-SHIFT".to_string(),
-        KeyCode::ShiftRight => "R-SHIFT".to_string(),
-        KeyCode::ControlLeft => "L-CTRL".to_string(),
-        KeyCode::ControlRight => "R-CTRL".to_string(),
-        KeyCode::AltLeft => "L-ALT".to_string(),
-        KeyCode::AltRight => "R-ALT".to_string(),
-        KeyCode::Enter => "ENTER".to_string(),
-        KeyCode::Tab => "TAB".to_string(),
-        KeyCode::Backspace => "BACKSPACE".to_string(),
-        KeyCode::ArrowUp => "UP".to_string(),
-        KeyCode::ArrowDown => "DOWN".to_string(),
-        KeyCode::ArrowLeft => "LEFT".to_string(),
-        KeyCode::ArrowRight => "RIGHT".to_string(),
-        other => format!("{other:?}").to_ascii_uppercase(),
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct KeybindConfig {
-    pub bindings: [(KeybindAction, KeyCode); 6],
-}
-
-impl Default for KeybindConfig {
-    fn default() -> Self {
-        Self {
-            bindings: KeybindAction::ALL.map(|a| (a, a.default_key())),
-        }
-    }
-}
-
-impl KeybindConfig {
-    pub fn key_for(&self, action: KeybindAction) -> KeyCode {
-        self.bindings.iter().find(|(a, _)| *a == action).map(|(_, k)| *k).unwrap_or_else(|| action.default_key())
-    }
-
-    pub fn set_key(&mut self, action: KeybindAction, key:KeyCode) {
-        if let Some((_, slot)) = self.bindings.iter_mut().find(|(a, _)| *a == action) {
-            *slot = key;
-        }
-    }
-
-    pub fn reset_key(&mut self, action: KeybindAction) {
-        self.set_key(action, action.default_key());
-    }
-
-    pub fn is_modified(&self, action: KeybindAction) -> bool {
-        self.key_for(action) != action.default_key()
     }
 }
 
@@ -244,12 +140,22 @@ enum MenuScreen {
     Keybinds,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct KeybindNameHitbox {
+    action: KeybindAction,
+    rect: Rect,
+}
+
 pub struct GuiState {
     pub root: GuiElement,
     pub cursor_pos: [f32; 2],
     screen: MenuScreen,
     listening_action: Option<KeybindAction>,
     screen_size: [f32; 2],
+    keybind_name_hitboxes: Vec<KeybindNameHitbox>,
+    hovered_action: Option<KeybindAction>,
+    hover_started_at: Option<Instant>,
+    showing_hovered_description: bool,
 }
 
 impl GuiState {
@@ -264,24 +170,30 @@ impl GuiState {
             screen: MenuScreen::Pause,
             listening_action: None,
             screen_size: [width, height],
+            keybind_name_hitboxes: Vec::new(),
+            hovered_action: None,
+            hover_started_at: None,
+            showing_hovered_description: false,
         };
-        state.rebuild(current_fov, &KeybindConfig::default());
+        state.rebuild(current_fov, &Keybinds::default());
         state
     }
 
-    pub fn open_pause_menu(&mut self, current_fov: f32, keybinds: &KeybindConfig) {
+    pub fn open_pause_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
         self.screen = MenuScreen::Pause;
         self.listening_action = None;
+        self.clear_hover();
         self.rebuild(current_fov, keybinds);
     }
 
-    pub fn open_keybinds_menu(&mut self, current_fov: f32, keybinds: &KeybindConfig) {
+    pub fn open_keybinds_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
         self.screen = MenuScreen::Keybinds;
         self.listening_action = None;
+        self.clear_hover();
         self.rebuild(current_fov, keybinds);
     }
 
-    pub fn set_listening_action(&mut self, action: Option<KeybindAction>, current_fov: f32, keybinds: &KeybindConfig) {
+    pub fn set_listening_action(&mut self, action: Option<KeybindAction>, current_fov: f32, keybinds: &Keybinds) {
         self.listening_action = action;
         self.rebuild(current_fov, keybinds);
     }
@@ -294,13 +206,60 @@ impl GuiState {
         self.listening_action
     }
 
-    pub fn rebuild(&mut self, current_fov: f32, keybinds: &KeybindConfig) {
+    fn clear_hover(&mut self) {
+        self.hovered_action = None;
+        self.hover_started_at = None;
+        self.showing_hovered_description = false;
+    }
+
+    fn detect_hovered_name(&self, x: f32, y: f32) -> Option<KeybindAction> {
+        if self.screen != MenuScreen::Keybinds {
+            return None;
+        }
+        self.keybind_name_hitboxes.iter().find(|hb| hb.rect.contains(x, y)).map(|hb| hb.action)
+    }
+
+
+    pub fn update_hover(&mut self, now: Instant, current_fov: f32, keybinds: &Keybinds) {
+        let current_hover = self.detect_hovered_name(self.cursor_pos[0], self.cursor_pos[1]);
+        if current_hover != self.hovered_action {
+            self.hovered_action = current_hover;
+            self.hover_started_at = current_hover.map(|_| now);
+            if self.showing_hovered_description {
+                self.showing_hovered_description = false;
+                self.rebuild(current_fov, keybinds);
+            }
+            return;
+        }
+
+        if let (Some(_action), Some(started)) = (self.hovered_action, self.hover_started_at) {
+            let should_show = now.saturating_duration_since(started) >= HOVER_DESCRIPTION_DELAY;
+            if should_show != self.showing_hovered_description {
+                self.showing_hovered_description = should_show;
+                self.rebuild(current_fov, keybinds);
+            }
+        }
+    }
+
+    pub fn rebuild(&mut self, current_fov: f32, keybinds: &Keybinds) {
         let width = self.screen_size[0];
         let height = self.screen_size[1];
+        self.keybind_name_hitboxes.clear();
 
         self.root = match self.screen {
             MenuScreen::Pause => Self::make_pause_root(width, height, current_fov),
-            MenuScreen::Keybinds => Self::make_keybinds_root(width, height, keybinds, self.listening_action),
+            MenuScreen::Keybinds => Self::make_keybinds_root(
+                width,
+                height,
+                keybinds, 
+                self.listening_action,
+                if self.showing_hovered_description {
+                    self.hovered_action
+                } else {
+                    None
+                },
+                &mut self.keybind_name_hitboxes,
+            ),
         }
     }
 
@@ -364,11 +323,13 @@ impl GuiState {
     fn make_keybinds_root(
         width: f32,
         height: f32,
-        keybinds: &KeybindConfig,
+        keybinds: &Keybinds,
         listening: Option<KeybindAction>,
+        tooltip_action: Option<KeybindAction>,
+        hitboxes: &mut Vec<KeybindNameHitbox>,
     ) -> GuiElement {
-        let panel_w = 700.0;
-        let panel_h = 430.0;
+        let panel_w = 720.0;
+        let panel_h = 440.0;
         let panel_x = (width - panel_w) * 0.5;
         let panel_y = (height - panel_h) * 0.5;
 
@@ -377,7 +338,7 @@ impl GuiState {
             rect: Rect::new(panel_x, panel_y + 14.0, panel_w, 24.0),
             text: "KEYBINDS".to_string(),
             color: [0.98, 0.98, 1.0, 1.0],
-            scale: 2.5,
+            scale: 2.0,
             centered: true,
         }));
 
@@ -390,24 +351,28 @@ impl GuiState {
             let is_listening = listening == Some(action);
             let modified = keybinds.is_modified(action);
 
-            let info_rect = Rect::new(panel_x + 18.0, ry, 340.0, row_h);
-            let bind_w = 210.0;
-            let bind_rect = Rect::new(panel_x + 370.0, ry + 4.0, bind_w, row_h - 8.0);
-            let reset_rect = Rect::new(panel_x + 590.0, ry + 4.0, 90.0, row_h - 8.0);
+            // let info_rect = Rect::new(panel_x + 18.0, ry, 340.0, row_h);
+            // let bind_w = 210.0;
+            let label_w = (action.label().chars().count() as f32 * 6.0 - 1.0) * 2.0 + 12.0;
+            let name_rect = Rect::new(panel_x + 18.0, ry + 6.0, label_w.min(340.0), 28.0);
+            let bind_rect = Rect::new(panel_x + 375.0, ry + 4.0, 220.0, row_h - 8.0);
+            let reset_rect = Rect::new(panel_x + 608.0, ry + 4.0, 92.0, row_h - 8.0);
 
+            hitboxes.push(KeybindNameHitbox {
+                action,
+                rect: name_rect,
+            });
+
+            let is_name_hovered = tooltip_action == Some(action);
             children.push(GuiElement::Label(GuiLabel {
-                rect: Rect::new(info_rect.x, info_rect.y + 4.0, info_rect.w, 16.0),
+                rect: name_rect,
                 text: action.label().to_string(),
-                color: [0.96, 0.96, 0.98, 1.0],
+                color: if is_name_hovered {
+                    [0.55, 0.85, 1.0, 1.0]
+                } else {
+                    [0.96, 0.96, 0.98, 1.0]
+                },
                 scale: 2.0,
-                centered: false,
-            }));
-
-            children.push(GuiElement::Label(GuiLabel {
-                rect: Rect::new(info_rect.x, info_rect.y + 22.0, info_rect.w, 16.0),
-                text: action.description().to_string(),
-                color: [0.72, 0.75, 0.80, 1.0],
-                scale: 1.5,
                 centered: false,
             }));
 
@@ -446,6 +411,24 @@ impl GuiState {
             }
         }
 
+        if let Some(action) = tooltip_action {
+            let tip_w = panel_w - 36.0;
+            let tip_h = 28.0;
+            let tip_x = panel_x + 18.0;
+            let tip_y = panel_y + panel_h - 84.0;
+            children.push(GuiElement::Panel {
+                rect: Rect::new(tip_x, tip_y, tip_w, tip_h),
+                color: [0.08, 0.09, 0.12, 0.98],
+                children: vec![GuiElement::Label(GuiLabel {
+                    rect: Rect::new(tip_x + 10.0, tip_y, tip_w - 20.0, tip_h),
+                    text: action.description().to_string(),
+                    color: [0.95, 0.96, 0.98, 1.0],
+                    scale: 1.5,
+                    centered: false,
+                })],
+            });
+        }
+
         let back_w = 180.0;
         let back_h = 36.0;
         children.push(GuiElement::Button(GuiButton {
@@ -468,14 +451,7 @@ impl GuiState {
         }
     }
 
-    pub fn relayout(&mut self, width: f32, height: f32) {
-        self.screen_size = [width, height];
-        let fov = self.fov_value().unwrap_or(70.0);
-        let default_kb = KeybindConfig::default();
-        self.rebuild(fov, &default_kb);
-    }
-
-    pub fn relayout_with_keybinds(&mut self, width: f32, height: f32, current_fov: f32, keybinds: &KeybindConfig) {
+    pub fn relayout_with_keybinds(&mut self, width: f32, height: f32, current_fov: f32, keybinds: &Keybinds) {
         self.screen_size = [width, height];
         self.rebuild(current_fov, keybinds);
     }
@@ -491,8 +467,16 @@ impl GuiState {
         find_fov(&self.root)
     }
 
-    pub fn on_cursor_moved(&mut self, x: f32, y: f32) -> Option<GuiAction> {
+    pub fn on_cursor_moved(
+        &mut self,
+        x: f32,
+        y: f32,
+        now: Instant,
+        current_fov: f32,
+        keybinds: &Keybinds,
+    ) -> Option<GuiAction> {
         self.cursor_pos = [x, y];
+        self.update_hover(now, current_fov, keybinds);
         Self::handle_move(&mut self.root, x)
     }
 

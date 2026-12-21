@@ -12,9 +12,11 @@ pub const PLAYER_EYE_HEIGHT: f32 = 1.62;
 
 pub const TICKS_PER_SECOND: f32 = 25.0;
 pub const TICK_DT: f32 = 1.0 / TICKS_PER_SECOND;
+const VOID_Y_THRESHOLD: f32 = -8.0;
 
 pub struct Player {
     pub position: Vec3,
+    pub spawn_pos: Vec3,
     pub velocity: Vec3,
     pub yaw: f32,
     pub pitch: f32,
@@ -28,6 +30,7 @@ impl Player {
     pub fn new(spawn_pos: Vec3) -> Self {
         Self {
             position: spawn_pos,
+            spawn_pos,
             velocity: Vec3::ZERO,
             yaw: -135.0_f32.to_radians(),
             pitch: -20.0_f32.to_radians(),
@@ -36,6 +39,16 @@ impl Player {
             jump_velocity: 7.5,
             gravity: 22.0,
         }
+    }
+
+    pub fn respawn_if_out_of_bounds(&mut self) -> bool {
+        if self.position.y < VOID_Y_THRESHOLD {
+            self.position = self.spawn_pos;
+            self.velocity = Vec3::ZERO;
+            self.on_ground = false;
+            return true;
+        }
+        false
     }
 
     pub fn look(&mut self, dx: f64, dy: f64, sensitivity: f32) {
@@ -214,7 +227,41 @@ impl Player {
         next.x += dx;
         if !self.overlaps_blocks(next, world){
             self.position.x = next.x;
+        } else if dx > 0.0 {
+            let min_y = self.position.y.floor() as i32;
+            let max_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+            let min_z = (self.position.z - self.half_d()).floor() as i32;
+            let max_z = (self.position.z + self.half_w() - 1e-4).floor() as i32;
+            let start_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
+            let end_x = (next.x + self.half_w() - 1e-4).floor() as i32;
+            'hit_pos_x: for bx in start_x ..= end_x {
+                for y in min_y..=max_y {
+                    for z in min_z..=max_z {
+                        if world.is_solid_at(bx, y, z) {
+                            self.position.x = bx as f32 - self.half_w() - 1e-4;
+                            break 'hit_pos_x;
+                        }
+                    }
+                }
+            }
+            self.velocity.x = 0.0;
         } else {
+            let min_y = self.position.y.floor() as i32;
+            let max_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+            let min_z = (self.position.z - self.half_d()).floor() as i32;
+            let max_z = (self.position.z + self.half_d() - 1e-4).floor() as i32;
+            let start_x = (self.position.x - self.half_w()).floor() as i32;
+            let end_x = (next.x - self.half_w()).floor() as i32;
+            'hit_neg_x: for bx in (end_x..=start_x).rev() {
+                for y in min_y..=max_y {
+                    for z in min_z..=max_z {
+                        if world.is_solid_at(bx, y, z) {
+                            self.position.x = (bx + 1) as f32 + self.half_w();
+                            break 'hit_neg_x;
+                        }
+                    }
+                }
+            }
             self.velocity.x = 0.0;
         }
     }
@@ -227,7 +274,41 @@ impl Player {
         next.z += dz;
         if !self.overlaps_blocks(next, world) {
             self.position.z = next.z;
+        } else if dz > 0.0 {
+            let min_x = (self.position.x - self.half_w()).floor() as i32;
+            let max_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
+            let min_y = self.position.y.floor() as i32;
+            let max_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+            let start_z = (self.position.y + self.half_d() - 1e-4).floor() as i32;
+            let end_z = (next.z + self.half_d() - 1e-4).floor() as i32;
+            'hit_pos_z: for bz in start_z..=end_z {
+                for x in min_x..=max_x {
+                    for y in min_y..=max_y {
+                        if world.is_solid_at(x, y, bz) {
+                            self.position.z = bz as f32 - self.half_d() - 1e-4;
+                            break 'hit_pos_z;
+                        }
+                    }
+                }
+            }
+            self.velocity.z = 0.0;
         } else {
+            let min_x = (self.position.x - self.half_w()).floor() as i32;
+            let max_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
+            let min_y = self.position.y.floor() as i32;
+            let max_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+            let start_z = (self.position.z - self.half_d()).floor() as i32;
+            let end_z = (next.z - self.half_d()).floor() as i32;
+            'hit_neg_z: for bz in (end_z..=start_z).rev() {
+                for x in min_x..=max_x {
+                    for y in min_y..=max_y {
+                        if world.is_solid_at(x, y, bz) {
+                            self.position.z = (bz + 1) as f32 + self.half_d();
+                            break 'hit_neg_z;
+                        }
+                    }
+                }
+            }
             self.velocity.z = 0.0;
         }
     }
@@ -241,11 +322,66 @@ impl Player {
             self.on_ground = false;
         } else {
             if dy < 0.0 {
-                let block_top = next.y.floor() + 1.0;
-                self.position.y = block_top;
-                self.on_ground = true;
+                let min_x = (self.position.x - self.half_w()).floor() as i32;
+                let max_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
+                let min_z = (self.position.z - self.half_d()).floor() as i32;
+                let max_z = (self.position.z + self.half_d() - 1e-4).floor() as i32;
+                let start_y = self.position.y.floor() as i32;
+                let end_y = next.y.floor() as i32;
+                'hit_neg_y: for by in (end_y..=start_y).rev() {
+                    for x in min_x..=max_x {
+                        for z in min_z..=max_z {
+                            if world.is_solid_at(x, by, z) {
+                                self.position.y = (by + 1) as f32;
+                                self.on_ground = true;
+                                break 'hit_neg_y;
+                            }
+                        }
+                    }
+                }
+            } else if dy > 0.0 {
+                let min_x = (self.position.x - self.half_w()).floor() as i32;
+                let max_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
+                let min_z = (self.position.z - self.half_d()).floor() as i32;
+                let max_z = (self.position.z + self.half_d() - 1e-4).floor() as i32;
+                let start_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+                let end_y = (next.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
+                'hit_pos_y: for by in start_y..=end_y {
+                    for x in min_x..=max_x {
+                        for z in min_z..=max_z {
+                            if world.is_solid_at(x, by, z) {
+                                self.position.y = by as f32 - PLAYER_HEIGHT - 1e-4;
+                                break 'hit_pos_y;
+                            }
+                        }
+                    }
+                }
             }
             self.velocity.y = 0.0;
         }
+    }
+
+    pub fn try_jump (&mut self) {
+        if self.on_ground {
+            self.velocity.y = self.jump_velocity;
+            self.on_ground = false;
+        }
+    }
+
+    pub fn step_with_move_input(&mut self, wish_dir: Vec3, world: &World, dt: f32) {
+        let dir = if wish_dir.length_squared() > 0.0 {
+            wish_dir.normalize()
+        } else {
+            Vec3::ZERO
+        };
+
+        self.velocity.x = dir.x * self.move_speed;
+        self.velocity.z = dir.z * self.move_speed;
+        self.velocity.y -= self.gravity*dt;
+
+        self.move_x(self.velocity.x * dt, world);
+        self.move_z(self.velocity.z * dt, world);
+        self.move_y(self.velocity.y * dt, world);
+        self.respawn_if_out_of_bounds();
     }
 }

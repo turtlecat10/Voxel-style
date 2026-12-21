@@ -19,6 +19,7 @@ struct GuiUniform {
 struct GuiQuadInstance {
     rect: [f32; 4],
     color: [f32; 4],
+    rot: f32,
 }
 
 #[repr(C)]
@@ -178,7 +179,7 @@ impl Renderer {
         });
 
         // let (overlay_buffer, overlay_bind_group, overlay_pipeline) = Self::create_overlay(&device, &queue, &config);
-        let (overlay_buffer, overlay_bind_group, overlay_pipeline, gui_quad_vertex_buffer, gui_quad_index_buffer,) = Self::create_overlay(&device, &config);
+        let (overlay_buffer, overlay_bind_group, overlay_pipeline, gui_quad_vertex_buffer, gui_quad_index_buffer) = Self::create_overlay(&device, &config);
 
         let mut chunk_meshes = HashMap::with_capacity(chunks_data.len());
         for (coord, offset, vertices, indices) in chunks_data {
@@ -229,7 +230,7 @@ impl Renderer {
             _pad: 0.0,
         };
         let offset_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Chunk OFfset Buffer"),
+            label: Some("Chunk Offset Buffer"),
             contents: bytemuck::bytes_of(&offset_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -380,6 +381,14 @@ impl Renderer {
         }
     }
 
+    fn push_rect(out: &mut Vec<GuiQuadInstance>, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        out.push(GuiQuadInstance {
+            rect: [x, y, w, h],
+            color,
+            rot: 0.0,
+        });
+    }
+
     fn push_text_in_bounds(
         text: &str,
         bounds: Rect,
@@ -389,25 +398,24 @@ impl Renderer {
         color: [f32; 4],
         out: &mut Vec<GuiQuadInstance>,
     ) {
-        let char_w = 5.0 * scale;
-        let advance = 6.0 * scale;
-        let mut cursor_x = x;
+        let pixel_w = scale.max(1.0);
+        let char_w = 5.0 * pixel_w;
+        let advance = 6.0 * pixel_w;
+        let mut cursor_x = x.round();
+        let base_y = y.round();
 
         for ch in text.chars() {
-            if cursor_x + char_w > bounds.x + bounds.w {
+            if cursor_x + char_w > bounds.x + bounds.w  + 0.5 {
                 break;
             }
             let rows = Self::glyph_rows(ch);
             for (r, bits) in rows.iter().enumerate() {
                 for c in 0..5 {
-                    if ((bits >> (4 -c)) & 1) == 1 {
-                        let px = cursor_x + c as f32 * scale;
-                        let py = y + r as f32 * scale;
-                        if px >= bounds.x && py >= bounds.y && px + scale <= bounds.x + bounds.w && py + scale <= bounds.y + bounds.h {
-                            out.push(GuiQuadInstance {
-                                rect: [px, py, scale, scale],
-                                color,
-                            });
+                    if ((bits >> (4 - c)) & 1) == 1 {
+                        let px = (cursor_x + c as f32 * pixel_w).round();
+                        let py = (base_y + r as f32 * pixel_w).round();
+                        if px + pixel_w <= bounds.x + bounds.w + 0.5 && py + pixel_w <= bounds.y + bounds.h + 0.5 {
+                            Self::push_rect(out, px, py, pixel_w, pixel_w, color);
                         }
                     }
                 }
@@ -427,18 +435,19 @@ impl Renderer {
         if count <= 0.0 {
             return;
         }
-        let text_w = (count * 6.0 - 1.0) * scale;
-        let text_h = 7.0 * scale;
+        let pixel_w = scale.max(1.0);
+        let text_w = (count * 6.0 - 1.0) * pixel_w;
+        let text_h = 7.0 * pixel_w;
         let start_x = bounds.x + (bounds.w - text_w) * 0.5;
         let start_y = bounds.y + (bounds.h - text_h) * 0.5;
-        Self::push_text_in_bounds(text, bounds, start_x, start_y, scale, color, out);
+        Self::push_text_in_bounds(text, bounds, start_x, start_y, pixel_w, color, out);
     }
 
     fn push_label_quads(lbl: &GuiLabel, out: &mut Vec<GuiQuadInstance>) {
         if lbl.centered {
             Self::push_centered_text(&lbl.text, lbl.rect, lbl.scale, lbl.color, out);
         } else {
-            let text_h = 7.0 * lbl.scale;
+            let text_h = 7.0 * lbl.scale.max(1.0);
             let start_y = lbl.rect.y + (lbl.rect.h - text_h) * 0.5;
             Self::push_text_in_bounds(&lbl.text, lbl.rect, lbl.rect.x, start_y, lbl.scale, lbl.color, out);
         }
@@ -450,28 +459,13 @@ impl Renderer {
         } else {
             tf.bg_color
         };
-        out.push(GuiQuadInstance {
-            rect: [tf.rect.x, tf.rect.y, tf.rect.w, tf.rect.w],
-            color: bg,
-        });
+        Self::push_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, tf.rect.h, bg);
 
         let bw = 1.5;
-        out.push(GuiQuadInstance {
-            rect: [tf.rect.x, tf.rect.y, tf.rect.w, bw],
-            color: tf.border_color,
-        });
-        out.push(GuiQuadInstance {
-            rect: [tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw],
-            color: tf.border_color,
-        });
-        out.push(GuiQuadInstance {
-            rect: [tf.rect.x, tf.rect.y, bw, tf.rect.h],
-            color: tf.border_color,
-        });
-        out.push(GuiQuadInstance {
-            rect: [tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h],
-            color: tf.border_color,
-        });
+        Self::push_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, bw, tf.border_color);
+        Self::push_rect(out, tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw, tf.border_color);
+        Self::push_rect(out, tf.rect.x, tf.rect.y, bw, tf.rect.h, tf.border_color);
+        Self::push_rect(out, tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h, tf.border_color);
 
         let scale = 2.0;
         let pad_x = 8.0;
@@ -489,10 +483,7 @@ impl Renderer {
     fn collect_gui_quads(el: &GuiElement, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>) {
         match el {
             GuiElement::Panel { rect, color, children } => {
-                out.push(GuiQuadInstance {
-                    rect: [rect.x, rect.y, rect.w, rect.h],
-                    color: *color,
-                });
+                Self::push_rect(out, rect.x, rect.y, rect.w, rect.h, *color);
                 for child in children {
                     Self::collect_gui_quads(child, cursor, out);
                 }
@@ -500,10 +491,8 @@ impl Renderer {
             GuiElement::Button(btn) => {
                 let hovered = btn.rect.contains(cursor[0], cursor[1]);
                 let col = if hovered { btn.hover_color } else { btn.color };
-                out.push(GuiQuadInstance {
-                    rect: [btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h],
-                    color: col,
-                });
+                Self::push_rect(out, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, col);
+                Self::push_centered_text(&btn.label, btn.rect, 2.0, btn.text_color, out);
             }
             GuiElement::Slider(slider) => {
                 let t = slider.normalized();
@@ -513,21 +502,11 @@ impl Renderer {
                 let knob_x = (slider.track.x + fill_w - knob_w * 0.5).clamp(slider.track.x, slider.track.x + slider.track.w - knob_w);
                 let knob_y = slider.track.y + (slider.track.h - knob_h) * 0.5;
 
-                let track_rect = Rect::new(slider.track.x, slider.track.y, slider.track.w, slider.track.h);
-                out.push(GuiQuadInstance {
-                    rect: [track_rect.x, track_rect.y, track_rect.w, track_rect.h],
-                    color: slider.track_color,
-                });
+                Self::push_rect(out, slider.track.x, slider.track.y, slider.track.w, slider.track.h, slider.track_color);
                 if fill_w > 0.0 {
-                    out.push(GuiQuadInstance {
-                        rect: [slider.track.x, slider.track.y, fill_w, slider.track.h],
-                        color: slider.fill_color,
-                    });
+                    Self::push_rect(out, slider.track.x, slider.track.y, fill_w, slider.track.h, slider.fill_color);
                 }
-                out.push(GuiQuadInstance {
-                    rect: [knob_x, knob_y, knob_w, knob_h],
-                    color: slider.knob_color,
-                });
+                Self::push_rect(out, knob_x, knob_y, knob_w, knob_h, slider.knob_color);
             }
             GuiElement::TextField(tf) => {
                 Self::push_text_field_quads(tf, out);
@@ -545,92 +524,148 @@ impl Renderer {
         let thickness = 2.0;
         let color = [1.0, 1.0, 1.0, 0.9];
 
-        out.push(GuiQuadInstance {
-            rect: [cx - arm_len, cy - thickness * 0.5, arm_len * 2.0, thickness],
-            color,
-        });
-
-        out.push(GuiQuadInstance {
-            rect: [cx - thickness * 0.5, cy - arm_len, thickness, arm_len * 2.0],
-            color,
-        });
+        Self::push_rect(out, cx - arm_len, cy - thickness * 0.5, arm_len * 2.0, thickness, color);
+        Self::push_rect(out, cx - thickness * 0.5, cy - arm_len, thickness, arm_len * 2.0, color);
     }
 
-    fn is_point_occluded_by_other_block(
+    fn snap_point_to_occlusion(
         cam_pos: glam::Vec3,
-        point: glam::Vec3,
+        target_pt: glam::Vec3,
         target_block: [i32; 3],
         world: &World,
-    ) -> bool {
-        let to_pt = point - cam_pos;
-        let dist = to_pt.length();
-        if dist < 0.05 {
-            return false;
+    ) -> glam::Vec3 {
+        let delta = target_pt - cam_pos;
+        let seg_len = delta.length();
+        if seg_len < 1e-4 {
+            return target_pt;
         }
-        let dir = to_pt / dist;
-        let step_size = 0.08_f32.min(dist * 0.25).max(0.02);
-        let max_travel = (dist - 0.03).max(0.0);
-        let mut t = 0.05;
-        while t < max_travel {
-            let sample = cam_pos + dir * t;
-            let bx = sample.x.floor() as i32;
-            let by = sample.y.floor() as i32;
-            let bz = sample.z.floor() as i32;
-            if [bx, by, bz] != target_block && world.is_solid_at(bx, by, bz) {
-                return true;
+        let dir = delta / seg_len;
+
+        let mut x = cam_pos.x.floor() as i32;
+        let mut y = cam_pos.y.floor() as i32;
+        let mut z = cam_pos.z.floor() as i32;
+
+        let step_x = if dir.x > 0.0 { 1 } else if dir.x < 0.0 { -1 } else { 0 };
+        let step_y = if dir.y > 0.0 { 1 } else if dir.y < 0.0 { -1 } else { 0 };
+        let step_z = if dir.z > 0.0 { 1 } else if dir.z < 0.0 { -1 } else { 0 };
+
+        let t_delta_x = if step_x != 0 { (1.0 / dir.x).abs() } else { f32::INFINITY };
+        let t_delta_y = if step_y != 0 { (1.0 / dir.y).abs() } else { f32::INFINITY };
+        let t_delta_z = if step_z != 0 { (1.0 / dir.z).abs() } else { f32::INFINITY };
+
+        let mut t_max_x = if step_x > 0 {
+            ((x + 1) as f32 - cam_pos.x) / dir.x
+        } else if step_x < 0 {
+            (x as f32 - cam_pos.x) / dir.x
+        } else {
+            f32::INFINITY
+        };
+
+        let mut t_max_y = if step_y > 0 {
+            ((y + 1) as f32 - cam_pos.y) / dir.y
+        } else if step_y < 0 {
+            (y as f32 - cam_pos.y) / dir.y
+        } else {
+            f32::INFINITY
+        };
+
+        let mut t_max_z = if step_z > 0 {
+            ((z + 1) as f32 - cam_pos.z) / dir.z
+        } else if step_z < 0 {
+            (z as f32 - cam_pos.z) / dir.z
+        } else {
+            f32::INFINITY
+        };
+
+        let mut t_current = 0.0_f32;
+        loop {
+            if [x, y, z] != target_block && world.is_solid_at(x, y, z) {
+                let hit_dist = (t_current - 0.003).clamp(0.0, seg_len);
+                return cam_pos + dir * hit_dist;
             }
-            t += step_size;
+
+            if t_max_x < t_max_y {
+                if t_max_x < t_max_z  {
+                    if t_max_x >= seg_len {
+                        break;
+                    }
+                    t_current = t_max_x;
+                    x += step_x;
+                    t_max_x += t_delta_x;
+                } else {
+                    if t_max_z >= seg_len {
+                        break;
+                    }
+                    t_current = t_max_z;
+                    z += step_z;
+                    t_max_z += t_delta_z;
+                }
+            } else if t_max_y < t_max_z {
+                if t_max_y >= seg_len {
+                    break;
+                }
+                t_current = t_max_y;
+                y += step_y;
+                t_max_y += t_delta_y;
+            } else {
+                if t_max_z >= seg_len {
+                    break;
+                }
+                t_current = t_max_z;
+                z += step_z;
+                t_max_z += t_delta_z;
+            }
         }
-        false
+        target_pt
     }
 
-    // fn push_line_segment_quad(
-    //     p0: glam::Vec2,
-    //     p1: glam::Vec2,
-    //     thickness: f32,
-    //     color: [f32; 4],
-    //     out: &mut Vec<GuiQuadInstance>,
-    // ) {
-    //     let delta = p1 - p0;
-    //     let len = delta.length();
-    //     if len < 0.5 {
-    //         return;
+    // fn is_point_occluded_by_other_block(
+    //     cam_pos: glam::Vec3,
+    //     point: glam::Vec3,
+    //     target_block: [i32; 3],
+    //     world: &World,
+    // ) -> bool {
+    //     let to_pt = point - cam_pos;
+    //     let dist = to_pt.length();
+    //     if dist < 0.05 {
+    //         return false;
     //     }
-    //     // let steps = (len / 4.0).ceil().clamp(1.0, 256.0) as usize;
-    //     // for i in 0..steps { 
-    //     //     let t = (i as f32 + 0.5) / steps as f32;
-    //     //     let pt = p0 + delta * t;
-    //     //     out.push(GuiQuadInstance {
-    //     //         rect: [
-    //     //             pt.x - thickness * 0.5,
-    //     //             pt.y - thickness * 0.5,
-    //     //             thickness,
-    //     //             thickness,
-    //     //         ],
-    //     //         color,
-    //     //     });
-    //     // }
-
-    //     let perp = glam::Vec2::new(-delta.y, delta.x) / len * (thickness * 0.5);
-    //     let a = p0 + perp;
-    //     let b = p1 + perp;
-    //     let c = p1 - perp;
-    //     let d = p0 - perp;
-    //     let min_x = a.x.min(b.x).min(c.x).min(d.x);
-    //     let min_y = a.y.min(b.y).min(c.y).min(d.y);
-    //     let max_x = a.x.max(b.x).max(c.x).max(d.x);
-    //     let max_y = a.y.max(b.y).max(c.y).max(d.y);
-
-    //     out.push(GuiQuadInstance {
-    //         rect: [
-    //             min_x,
-    //             min_y,
-    //             (max_x - min_x).max(thickness),
-    //             (max_y - min_y).max(thickness),
-    //         ],
-    //         color,
-    //     });
+    //     let dir = to_pt / dist;
+    //     let step_size = 0.08_f32.min(dist * 0.25).max(0.02);
+    //     let max_travel = (dist - 0.03).max(0.0);
+    //     let mut t = 0.05;
+    //     while t < max_travel {
+    //         let sample = cam_pos + dir * t;
+    //         let bx = sample.x.floor() as i32;
+    //         let by = sample.y.floor() as i32;
+    //         let bz = sample.z.floor() as i32;
+    //         if [bx, by, bz] != target_block && world.is_solid_at(bx, by, bz) {
+    //             return true;
+    //         }
+    //         t += step_size;
+    //     }
+    //     false
     // }
+
+    fn push_oriented_segment(
+        p0: glam::Vec2,
+        p1: glam::Vec2,
+        thickness: f32,
+        color: [f32; 4],
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let delta = p1 - p0;
+        let len = delta.length();
+        if len < 0.25 {
+            return;
+        }
+        let angle = delta.y.atan2(delta.x);
+        out.push(GuiQuadInstance {
+            rect: [p0.x, p0.y, len, thickness],
+            color,
+            rot: angle,
+        });
+    }
 
     fn push_target_block_highlight_quads(
         &self, 
@@ -707,9 +742,9 @@ impl Renderer {
             (0, 4), (1, 5), (2, 6), (3, 7),
         ];
 
-        let edge_color = [0.08, 0.08, 0.08, 0.92];
-        let thickness = 2.0;
-        let sub_steps = 24usize;
+        let edge_color = [0.0, 0.0, 0.0, 0.96];
+        let thickness = 2.5;
+        let sub_steps = 48usize;
 
         for (idx, (a, b)) in EDGES.iter().enumerate() {
             if !visible_edge_mask[idx] {
@@ -721,33 +756,27 @@ impl Renderer {
             for s in 0..sub_steps {
                 let t0 = s as f32 / sub_steps as f32;
                 let t1 = (s + 1) as f32 / sub_steps as f32;
-                let tm = (t0 + t1) * 0.5;;
-                let world_min = p0_3d.lerp(p1_3d, tm);
+                let pt0 = p0_3d.lerp(p1_3d, t0);
+                let pt1 = p0_3d.lerp(p1_3d, t1);
+                let snapped_0 = Self::snap_point_to_occlusion(
+                    camera.position,
+                    pt0,
+                    target_block,
+                    world,
+                );
+                let snapped_1 = Self::snap_point_to_occlusion(
+                    camera.position,
+                    pt1,
+                    target_block,
+                    world,
+                );
 
-                if Self::is_point_occluded_by_other_block(camera.position, world_min, target_block, world) {
+                if snapped_0.distance_squared(pt0) > 1e-6 || snapped_1.distance_squared(pt1) > 1e-6 {
                     continue;
                 }
 
-                if let (Some(s0), Some(s1)) = (project(p0_3d.lerp(p1_3d, t0)), project(p0_3d.lerp(p1_3d, t1))) {
-                    let delta = s1 - s0;
-                    let len = delta.length();
-                    if len >= 0.25 {
-                        let perp = glam::Vec2::new(-delta.y, delta.x) / len * (thickness * 0.5);
-                        let pts = [s0 + perp, s1 + perp, s1 - perp, s0 - perp];
-                        let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
-                        let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
-                        let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
-                        let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
-                        out.push(GuiQuadInstance {
-                            rect: [
-                                min_x,
-                                min_y,
-                                (max_x - min_x).max(thickness),
-                                (max_y - min_y).max(thickness),
-                            ],
-                            color: edge_color,
-                        });
-                    }
+                if let (Some(s0), Some(s1)) = (project(snapped_0), project(snapped_1)) {
+                    Self::push_oriented_segment(s0, s1, thickness, edge_color, out);
                 }
             }
         }
@@ -966,6 +995,11 @@ impl Renderer {
                                 shader_location: 2,
                                 format: wgpu::VertexFormat::Float32x4,
                             },
+                            wgpu::VertexAttribute {
+                                offset: 32,
+                                shader_location: 3,
+                                format: wgpu::VertexFormat::Float32,
+                            }
                         ],
                     },
                 ],

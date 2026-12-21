@@ -1,5 +1,6 @@
 mod camera;
 mod gui;
+mod keybinds;
 mod mesher;
 mod player;
 mod renderer;
@@ -16,7 +17,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use camera::Camera;
-use gui::{GuiAction, GuiState, KeybindAction, KeybindConfig};
+use gui::{GuiAction, GuiState};
+use keybinds::Keybinds;
 use mesher::ChunkMeshCache;
 use player::{Player, TICK_DT};
 use renderer::Renderer;
@@ -30,8 +32,8 @@ struct App {
     world: World,
     mesh_caches: HashMap<(i32, i32), ChunkMeshCache>,
     gui: GuiState,
-    keybinds: KeybindConfig,
-    player:Player,  
+    keybinds: Keybinds,
+    player: Player,  
     camera: Camera,
     pressed_keys: HashSet<KeyCode>,
     last_time: Instant,
@@ -58,7 +60,7 @@ impl App {
             world,
             mesh_caches,
             gui,
-            keybinds: KeybindConfig::default(),
+            keybinds: Keybinds::default(),
             player,
             camera,
             pressed_keys: HashSet::new(),
@@ -96,6 +98,7 @@ impl App {
         if let Some(window) = &self.window {
             let size = window.inner_size();
             if self.paused {
+                self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds);
                 self.gui.relayout_with_keybinds(
                     size.width.max(1) as f32,
                     size.height.max(1) as f32,
@@ -201,7 +204,7 @@ impl App {
         self.tick_accumulator += frame_dt;
         let mut ran_tick = false;
         while self.tick_accumulator >= TICK_DT {
-            self.player.tick(&self.pressed_keys, &self.world, TICK_DT);
+            self.keybinds.execute_tick(&self.pressed_keys, &mut self.player, &self.world, TICK_DT);
             self.tick_accumulator -= TICK_DT;
             ran_tick = true;
         }
@@ -288,7 +291,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.paused && let Some(action) = self.gui.on_cursor_moved(position.x as f32, position.y as f32) {
+                if self.paused && let Some(action) = self.gui.on_cursor_moved(
+                    position.x as f32,
+                    position.y as f32,
+                    Instant::now(),
+                    self.camera.fov_degrees,
+                    &self.keybinds,
+                ) {
                     self.apply_gui_action(action);
                 }
             }
@@ -336,11 +345,15 @@ impl ApplicationHandler for App {
                             self.gui.set_listening_action(None, self.camera.fov_degrees, &self.keybinds);
                         }
                     }
-                }
-                let pause_key = self.keybinds.key_for(KeybindAction::Pause);
-                if code == pause_key && state == ElementState::Pressed {
-                    self.set_paused(!self.paused);
                     return;
+                }
+                if state == ElementState::Pressed {
+                    let mut next_paused = self.paused;
+                    let mut pause_setter = |p: bool| next_paused = p;
+                    if self.keybinds.on_key_pressed(code, &mut self.paused, &mut pause_setter) {
+                        self.set_paused(next_paused);
+                        return;
+                    }
                 }
 
                 if self.paused && self.gui.has_focused_text_field() && state == ElementState::Pressed {
