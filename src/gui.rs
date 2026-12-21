@@ -3,6 +3,16 @@ use std::time::{Duration, Instant};
 use crate::keybinds::{keycode_display_name, KeybindAction, Keybinds};
 
 const HOVER_DESCRIPTION_DELAY: Duration = Duration::from_secs(1);
+const BASE_KEYBIND_ROW_H: f32 = 42.0;
+const BASE_KEYBIND_ROW_GAP: f32 = 8.0;
+const BASE_GUI_WIDTH: f32 = 1280.0;
+const BASE_GUI_HEIGHT: f32 = 720.0;
+
+pub fn compute_gui_scale(width: f32, height: f32) -> f32 {
+    let sx = (width.max(1.0) / BASE_GUI_WIDTH).max(0.5);
+    let sy = (height.max(1.0) / BASE_GUI_HEIGHT).max(0.5);
+    sx.min(sy)
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Rect {
@@ -39,15 +49,23 @@ pub struct GuiButton {
     pub text_color: [f32; 4],
     pub color: [f32; 4],
     pub hover_color: [f32; 4],
+    pub text_scale: f32,
     pub action: GuiAction,
 }
 
 #[derive(Clone, Debug)]
 pub struct GuiSlider {
+    pub label: String,
+    pub label_color: [f32; 4],
+    pub value_color: [f32; 4],
+    pub show_value: bool,
+    pub show_min_max: bool,
+    pub decimals: usize,
     pub track: Rect,
     pub min: f32,
     pub max: f32,
     pub value: f32,
+    pub scale: f32,
     pub track_color: [f32; 4],
     pub fill_color: [f32; 4],
     pub knob_color: [f32; 4],
@@ -68,6 +86,14 @@ impl GuiSlider {
         self.value = self.min + t * (self.max - self.min);
         self.value
     }
+
+    pub fn format_number(&self, v: f32) -> String {
+        if self.decimals == 0 {
+            format!("{}", v.round() as i64)
+        } else {
+            format!("{:.*}", self.decimals, v)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -80,12 +106,14 @@ pub struct GuiTextField {
     pub border_color: [f32; 4],
     pub text_color: [f32; 4],
     pub placeholder_color: [f32; 4],
+    pub text_scale: f32,
     pub focused: bool,
     pub max_len: Option<usize>,
 }
 
 impl GuiTextField {
     pub fn new(rect: Rect, placeholder: impl Into<String>) -> Self {
+        let text_scale = compute_gui_scale(rect.w, rect.h);
         Self {
             rect,
             text: String::new(),
@@ -95,6 +123,7 @@ impl GuiTextField {
             border_color: [0.45, 0.45, 0.52, 1.0],
             text_color: [0.96, 0.96, 0.98, 1.0],
             placeholder_color: [0.58, 0.58, 0.64, 1.0],
+            text_scale,
             focused: false,
             max_len: None,
         }
@@ -127,10 +156,17 @@ pub enum GuiElement {
         color: [f32; 4],
         children: Vec<GuiElement>,
     },
+    ScrollArea {
+        rect: Rect,
+        color: [f32; 4],
+        scroll_y: f32,
+        content_height: f32,
+        scale: f32,
+        children: Vec<GuiElement>,
+    },
     Button(GuiButton),
     Slider(GuiSlider),
     TextField(GuiTextField),
-
     Label(GuiLabel),
 }
 
@@ -156,6 +192,7 @@ pub struct GuiState {
     hovered_action: Option<KeybindAction>,
     hover_started_at: Option<Instant>,
     showing_hovered_description: bool,
+    keybinds_scroll_y: f32,
 }
 
 impl GuiState {
@@ -174,6 +211,7 @@ impl GuiState {
             hovered_action: None,
             hover_started_at: None,
             showing_hovered_description: false,
+            keybinds_scroll_y: 0.0,
         };
         state.rebuild(current_fov, &Keybinds::default());
         state
@@ -182,6 +220,7 @@ impl GuiState {
     pub fn open_pause_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
         self.screen = MenuScreen::Pause;
         self.listening_action = None;
+        self.keybinds_scroll_y = 0.0;
         self.clear_hover();
         self.rebuild(current_fov, keybinds);
     }
@@ -189,6 +228,7 @@ impl GuiState {
     pub fn open_keybinds_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
         self.screen = MenuScreen::Keybinds;
         self.listening_action = None;
+        self.keybinds_scroll_y = 0.0;
         self.clear_hover();
         self.rebuild(current_fov, keybinds);
     }
@@ -212,13 +252,53 @@ impl GuiState {
         self.showing_hovered_description = false;
     }
 
+    fn keybinds_list_viewport(&self) -> Rect {
+        let s = self.gui_scale();
+        let panel_w = 720.0 * s;
+        let panel_h = 440.0 * s;
+        let panel_x = (self.screen_size[0] - panel_w) * 0.5;
+        let panel_y = (self.screen_size[1] - panel_h) * 0.5;
+        Rect::new(panel_x + 14.0 * s, panel_y + 52.0 * s, panel_w - 28.0 * s, 272.0 * s)
+    }
+
+    fn keybinds_max_scroll(&self) -> f32 {
+        let s = self.gui_scale();
+        let row_h = BASE_KEYBIND_ROW_H * s;
+        let row_gap = BASE_KEYBIND_ROW_GAP * s;
+        let count = KeybindAction::ALL.len() as f32;
+        let content_h = if count > 0.0 {
+            count * row_h + (count - 1.0).max(0.0) * row_gap
+        } else {
+            0.0
+        };
+        let view_h = self.keybinds_list_viewport().h;
+        (content_h - view_h).max(0.0)
+    }
+
+    pub fn on_scroll(&mut self, delta_y: f32, current_fov: f32, keybinds: &Keybinds) {
+        if self.screen != MenuScreen::Keybinds {
+            return;
+        }
+        let s = self.gui_scale();
+        let max_scroll = self.keybinds_max_scroll();
+        let next_scroll = (self.keybinds_scroll_y - delta_y * 36.0 * s).clamp(0.0, max_scroll);
+        if (next_scroll - self.keybinds_scroll_y).abs() > f32::EPSILON {
+            self.keybinds_scroll_y = next_scroll;
+            self.update_hover(Instant::now(), current_fov, keybinds);
+            self.rebuild(current_fov, keybinds);
+        }
+    }
+
     fn detect_hovered_name(&self, x: f32, y: f32) -> Option<KeybindAction> {
         if self.screen != MenuScreen::Keybinds {
             return None;
         }
+        let vp = self.keybinds_list_viewport();
+        if !vp.contains(x, y) {
+            return None;
+        }
         self.keybind_name_hitboxes.iter().find(|hb| hb.rect.contains(x, y)).map(|hb| hb.action)
     }
-
 
     pub fn update_hover(&mut self, now: Instant, current_fov: f32, keybinds: &Keybinds) {
         let current_hover = self.detect_hovered_name(self.cursor_pos[0], self.cursor_pos[1]);
@@ -258,27 +338,29 @@ impl GuiState {
                 } else {
                     None
                 },
+                self.keybinds_scroll_y,
                 &mut self.keybind_name_hitboxes,
             ),
         }
     }
 
     pub fn make_pause_root(width: f32, height: f32, current_fov: f32) -> GuiElement {
-        let panel_w = 340.0;
-        let panel_h = 250.0;
+        let s = compute_gui_scale(width, height);
+        let panel_w = 340.0 * s;
+        let panel_h = 260.0 * s;
         let panel_x = (width - panel_w) * 0.5;
         let panel_y = (height - panel_h) * 0.5;
 
-        let slider_w = 260.0;
-        let slider_h = 14.0;
+        let slider_w = 260.0 * s;
+        let slider_h = 14.0 * s;
         let slider_x = panel_x + (panel_w - slider_w) * 0.5;
-        let slider_y = panel_y + 44.0;
+        let slider_y = panel_y + 52.0 * s;
 
-        let btn_w = 220.0;
-        let btn_h = 40.0;
+        let btn_w = 220.0 * s;
+        let btn_h = 40.0 * s;
         let btn_x = panel_x + (panel_w - btn_w) * 0.5;
-        let resume_y = panel_y + 92.0;
-        let keybinds_y = panel_y + 146.0;
+        let resume_y = panel_y + 104.0 * s;
+        let keybinds_y = panel_y + 158.0 * s;
 
         GuiElement::Panel {
             rect: Rect::new(0.0, 0.0, width, height),
@@ -289,10 +371,17 @@ impl GuiState {
                     color: [0.14, 0.14, 0.16, 0.90],
                     children: vec![
                         GuiElement::Slider(GuiSlider {
+                            label: "FOV".to_string(),
+                            label_color: [0.96, 0.96, 0.98, 1.0],
+                            value_color: [0.80, 0.90, 1.0, 1.0],
+                            show_value: true,
+                            show_min_max: true,
+                            decimals: 0,
                             track: Rect::new(slider_x, slider_y, slider_w, slider_h),
                             min: 40.0,
                             max: 110.0,
                             value: current_fov.clamp(40.0, 110.0),
+                            scale: s,
                             track_color: [0.28, 0.28, 0.32, 1.0],
                             fill_color: [0.25, 0.68, 0.35, 1.0],
                             knob_color: [0.95, 0.95, 0.95, 1.0],
@@ -304,6 +393,7 @@ impl GuiState {
                             text_color: [0.96, 0.96, 0.98, 1.0],
                             color: [0.26, 0.26, 0.30, 1.0],
                             hover_color: [0.38, 0.38, 0.44, 1.0],
+                            text_scale: 2.0 * s,
                             action: GuiAction::Resume,
                         }),
                         GuiElement::Button(GuiButton {
@@ -312,6 +402,7 @@ impl GuiState {
                             text_color: [0.96, 0.96, 0.98, 1.0],
                             color: [0.24, 0.30, 0.38, 1.0],
                             hover_color: [0.34, 0.42, 0.52, 1.0],
+                            text_scale: 2.0 * s,
                             action: GuiAction::OpenKeybinds,
                         }),
                     ],
@@ -326,45 +417,56 @@ impl GuiState {
         keybinds: &Keybinds,
         listening: Option<KeybindAction>,
         tooltip_action: Option<KeybindAction>,
+        scroll_y: f32,
         hitboxes: &mut Vec<KeybindNameHitbox>,
     ) -> GuiElement {
-        let panel_w = 720.0;
-        let panel_h = 440.0;
+        let s = compute_gui_scale(width, height);
+        let panel_w = 720.0 * s;
+        let panel_h = 440.0 * s;
         let panel_x = (width - panel_w) * 0.5;
         let panel_y = (height - panel_h) * 0.5;
+        let row_h = BASE_KEYBIND_ROW_H * s;
+        let row_gap = BASE_KEYBIND_ROW_GAP * s;
 
         let mut children = Vec::new();
         children.push(GuiElement::Label(GuiLabel {
-            rect: Rect::new(panel_x, panel_y + 14.0, panel_w, 24.0),
+            rect: Rect::new(panel_x, panel_y + 14.0 * s, panel_w, 24.0 * s),
             text: "KEYBINDS".to_string(),
             color: [0.98, 0.98, 1.0, 1.0],
-            scale: 2.0,
+            scale: 2.0 * s,
             centered: true,
         }));
 
-        let row_h = 42.0;
-        let row_gap = 8.0;
-        let start_y = panel_y + 52.0;
+        let list_rect = Rect::new(panel_x + 14.0 * s, panel_y + 52.0 * s, panel_w - 28.0 * s, 272.0 * s);
+        let mut row_elements = Vec::new();
+        let count = KeybindAction::ALL.len() as f32;
+        let content_height = if count > 0.0 {
+            count * row_h + (count - 1.0).max(0.0) * row_gap
+        } else {
+            0.0
+        };
 
         for (i, action) in KeybindAction::ALL.iter().copied().enumerate() {
-            let ry = start_y + i as f32 * (row_h + row_gap);
+            let ry = list_rect.y + i as f32 * (row_h + row_gap) - scroll_y;
             let is_listening = listening == Some(action);
             let modified = keybinds.is_modified(action);
 
             // let info_rect = Rect::new(panel_x + 18.0, ry, 340.0, row_h);
             // let bind_w = 210.0;
-            let label_w = (action.label().chars().count() as f32 * 6.0 - 1.0) * 2.0 + 12.0;
-            let name_rect = Rect::new(panel_x + 18.0, ry + 6.0, label_w.min(340.0), 28.0);
-            let bind_rect = Rect::new(panel_x + 375.0, ry + 4.0, 220.0, row_h - 8.0);
-            let reset_rect = Rect::new(panel_x + 608.0, ry + 4.0, 92.0, row_h - 8.0);
+            let label_w = (action.label().chars().count() as f32 * 6.0 - 1.0) * (2.0 * s) + 12.0 * s;
+            let name_rect = Rect::new(panel_x + 18.0 * s, ry + 6.0 * s, label_w.min(340.0 * s), 28.0 * s);
+            let bind_rect = Rect::new(panel_x + 375.0 * s, ry + 4.0 * s, 220.0 * s, row_h - 8.0 * s);
+            let reset_rect = Rect::new(panel_x + 608.0 * s, ry + 4.0 * s, 82.0 * s, row_h - 8.0 * s);
 
-            hitboxes.push(KeybindNameHitbox {
-                action,
-                rect: name_rect,
-            });
+            if name_rect.y + name_rect.h >= list_rect.y && name_rect.y <= list_rect.y + list_rect.h {
+                hitboxes.push(KeybindNameHitbox {
+                    action,
+                    rect: name_rect,
+                });
+            }
 
             let is_name_hovered = tooltip_action == Some(action);
-            children.push(GuiElement::Label(GuiLabel {
+            row_elements.push(GuiElement::Label(GuiLabel {
                 rect: name_rect,
                 text: action.label().to_string(),
                 color: if is_name_hovered {
@@ -372,7 +474,7 @@ impl GuiState {
                 } else {
                     [0.96, 0.96, 0.98, 1.0]
                 },
-                scale: 2.0,
+                scale: 2.0 * s,
                 centered: false,
             }));
 
@@ -382,7 +484,7 @@ impl GuiState {
                 keycode_display_name(keybinds.key_for(action))
             };
 
-            children.push(GuiElement::Button(GuiButton {
+            row_elements.push(GuiElement::Button(GuiButton {
                 rect: bind_rect,
                 label: bind_text,
                 text_color: [0.98, 0.98, 1.0, 1.0],
@@ -396,6 +498,7 @@ impl GuiState {
                 } else {
                     [0.36, 0.39, 0.46, 1.0]
                 },
+                text_scale: 2.0 * s,
                 action: GuiAction::StartRebind(action),
             }));
 
@@ -406,37 +509,48 @@ impl GuiState {
                     text_color: [0.98, 0.98, 1.0, 1.0],
                     color: [0.45, 0.22, 0.22, 1.0],
                     hover_color: [0.60, 0.28, 0.28, 1.0],
+                    text_scale: 2.0 * s,
                     action: GuiAction::ResetKeybind(action),
                 }));
             }
         }
 
+        children.push(GuiElement::ScrollArea {
+            rect: list_rect,
+            color: [0.10, 0.10, 0.12, 0.75],
+            scroll_y,
+            content_height,
+            scale: s,
+            children: row_elements,
+        });
+
         if let Some(action) = tooltip_action {
-            let tip_w = panel_w - 36.0;
-            let tip_h = 28.0;
-            let tip_x = panel_x + 18.0;
-            let tip_y = panel_y + panel_h - 84.0;
+            let tip_w = panel_w - 36.0 * s;
+            let tip_h = 28.0 * s;
+            let tip_x = panel_x + 18.0 * s;
+            let tip_y = panel_y + panel_h - 84.0 * s;
             children.push(GuiElement::Panel {
                 rect: Rect::new(tip_x, tip_y, tip_w, tip_h),
                 color: [0.08, 0.09, 0.12, 0.98],
                 children: vec![GuiElement::Label(GuiLabel {
-                    rect: Rect::new(tip_x + 10.0, tip_y, tip_w - 20.0, tip_h),
+                    rect: Rect::new(tip_x + 10.0, tip_y, tip_w - 20.0 * s, tip_h),
                     text: action.description().to_string(),
                     color: [0.95, 0.96, 0.98, 1.0],
-                    scale: 1.5,
+                    scale: 1.5 * s,
                     centered: false,
                 })],
             });
         }
 
-        let back_w = 180.0;
-        let back_h = 36.0;
+        let back_w = 180.0 * s;
+        let back_h = 36.0 * s;
         children.push(GuiElement::Button(GuiButton {
-            rect: Rect::new(panel_x + (panel_w - back_w) * 0.5, panel_y + panel_h - 46.0, back_w, back_h),
+            rect: Rect::new(panel_x + (panel_w - back_w) * 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
             label: "BACK".to_string(),
             text_color: [0.96, 0.96, 0.98, 1.0],
             color: [0.26, 0.26, 0.30, 1.0],
             hover_color: [0.38, 0.38, 0.44, 1.0],
+            text_scale: 2.0 * s,
             action: GuiAction::OpenPauseMenu,
         }));
 
@@ -460,7 +574,7 @@ impl GuiState {
         fn find_fov(el: &GuiElement) -> Option<f32> {
             match el {
                 GuiElement::Slider(s) => Some(s.value),
-                GuiElement::Panel { children, .. } => children.iter().find_map(find_fov),
+                GuiElement::Panel { children, .. } | GuiElement::ScrollArea {children, .. } => children.iter().find_map(find_fov),
                 GuiElement::Button(_) | GuiElement::TextField(_) | GuiElement::Label(_) => None,
             }
         }
@@ -507,7 +621,7 @@ impl GuiState {
         match el {
             GuiElement::Button(btn) if btn.rect.contains(x, y) => Some(btn.action),
             GuiElement::Slider(s) => {
-                let hit_rect = Rect::new(s.track.x - 8.0, s.track.y - 10.0, s.track.w + 16.0, s.track.h + 20.0);
+                let hit_rect = Rect::new(s.track.x - 8.0 * s.scale, s.track.y - 10.0 * s.scale, s.track.w + 16.0 * s.scale, s.track.h + 20.0 * s.scale);
                 if hit_rect.contains(x, y) {
                     s.dragging = true;
                     let val = s.set_from_cursor_x(x);
@@ -519,6 +633,18 @@ impl GuiState {
                 tf.focused = tf.rect.contains(x, y);
                 None
             }
+            GuiElement::ScrollArea { rect, children, .. } => {
+                if !rect.contains(x, y) {
+                    return None;
+                }
+                for c in children.iter_mut().rev() {
+                    if let Some(act) = Self::handle_press(c, x, y) {
+                        return Some(act);
+                    }
+                }
+                None
+            }
+
             GuiElement::Panel { children, .. } => {
                 for c in children.iter_mut().rev() {
                     if let Some(act) = Self::handle_press(c, x, y) {
@@ -586,5 +712,9 @@ impl GuiState {
             }
         }
         pop(&mut self.root);
+    }
+
+    fn gui_scale(&self) -> f32 {
+        compute_gui_scale(self.screen_size[0], self.screen_size[1])
     }
 }

@@ -4,7 +4,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::camera::Camera;
-use crate::gui::{GuiElement, GuiLabel, GuiTextField, Rect};
+use crate::gui::{compute_gui_scale, GuiElement, GuiLabel, GuiTextField, Rect};
 use crate::voxel::{VoxelVertex, World};
 
 #[repr(C)]
@@ -389,6 +389,28 @@ impl Renderer {
         });
     }
 
+    fn push_clipped_rect(
+        out: &mut Vec<GuiQuadInstance>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [f32; 4],
+        clip: Option<Rect>,
+    ) {
+        let Some(c) = clip else {
+            Self::push_rect(out, x, y, w, h, color);
+            return;
+        };
+        let x0 = x.max(c.x);
+        let y0 = y.max(c.y);
+        let x1 = (x + w).min(c.x + c.w);
+        let y1 = (y + h).min(c.y + c.h);
+        if x1 > x0 && y1 > y0 {
+            Self::push_rect(out, x0, y0, x1 - x0, y1 - y0, color);
+        }
+    }
+
     fn push_text_in_bounds(
         text: &str,
         bounds: Rect,
@@ -397,25 +419,26 @@ impl Renderer {
         scale: f32,
         color: [f32; 4],
         out: &mut Vec<GuiQuadInstance>,
+        clip: Option<Rect>,
     ) {
-        let pixel_w = scale.max(1.0);
+        let pixel_w = scale.round().max(1.0);
         let char_w = 5.0 * pixel_w;
         let advance = 6.0 * pixel_w;
         let mut cursor_x = x.round();
         let base_y = y.round();
 
         for ch in text.chars() {
-            if cursor_x + char_w > bounds.x + bounds.w  + 0.5 {
+            if cursor_x + char_w > bounds.x + bounds.w + 3.0 * scale {
                 break;
             }
             let rows = Self::glyph_rows(ch);
             for (r, bits) in rows.iter().enumerate() {
                 for c in 0..5 {
                     if ((bits >> (4 - c)) & 1) == 1 {
-                        let px = (cursor_x + c as f32 * pixel_w).round();
-                        let py = (base_y + r as f32 * pixel_w).round();
+                        let px = cursor_x + c as f32 * pixel_w;
+                        let py = base_y + r as f32 * pixel_w;
                         if px + pixel_w <= bounds.x + bounds.w + 0.5 && py + pixel_w <= bounds.y + bounds.h + 0.5 {
-                            Self::push_rect(out, px, py, pixel_w, pixel_w, color);
+                            Self::push_clipped_rect(out, px, py, pixel_w, pixel_w, color, clip);
                         }
                     }
                 }
@@ -430,26 +453,27 @@ impl Renderer {
         scale: f32,
         color: [f32; 4],
         out: &mut Vec<GuiQuadInstance>,
+        clip: Option<Rect>,
     ) {
         let count = text.chars().count() as f32;
         if count <= 0.0 {
             return;
         }
-        let pixel_w = scale.max(1.0);
+        let pixel_w = scale.round().max(1.0);
         let text_w = (count * 6.0 - 1.0) * pixel_w;
         let text_h = 7.0 * pixel_w;
-        let start_x = bounds.x + (bounds.w - text_w) * 0.5;
-        let start_y = bounds.y + (bounds.h - text_h) * 0.5;
-        Self::push_text_in_bounds(text, bounds, start_x, start_y, pixel_w, color, out);
+        let start_x = (bounds.x + (bounds.w - text_w) * 0.5).round();
+        let start_y = (bounds.y + (bounds.h - text_h) * 0.5).round();
+        Self::push_text_in_bounds(text, bounds, start_x, start_y, pixel_w, color, out, clip);
     }
 
-    fn push_label_quads(lbl: &GuiLabel, out: &mut Vec<GuiQuadInstance>) {
+    fn push_label_quads(lbl: &GuiLabel, out: &mut Vec<GuiQuadInstance>, clip: Option<Rect>) {
         if lbl.centered {
-            Self::push_centered_text(&lbl.text, lbl.rect, lbl.scale, lbl.color, out);
+            Self::push_centered_text(&lbl.text, lbl.rect, lbl.scale, lbl.color, out, clip);
         } else {
             let text_h = 7.0 * lbl.scale.max(1.0);
             let start_y = lbl.rect.y + (lbl.rect.h - text_h) * 0.5;
-            Self::push_text_in_bounds(&lbl.text, lbl.rect, lbl.rect.x, start_y, lbl.scale, lbl.color, out);
+            Self::push_text_in_bounds(&lbl.text, lbl.rect, lbl.rect.x, start_y, lbl.scale, lbl.color, out, clip);
         }
     }
 
@@ -467,77 +491,132 @@ impl Renderer {
         Self::push_rect(out, tf.rect.x, tf.rect.y, bw, tf.rect.h, tf.border_color);
         Self::push_rect(out, tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h, tf.border_color);
 
-        let scale = 2.0;
-        let pad_x = 8.0;
+        let scale = tf.text_scale.max(1.0);
+        let pad_x = 8.0 * (scale * 0.5).max(0.5);;
         let text_h = 7.0 * scale;
         let ty = tf.rect.y + (tf.rect.h - text_h) * 0.5;
         let inner = Rect::new(tf.rect.x + pad_x, tf.rect.y + 2.0, (tf.rect.w - pad_x * 2.0).max(0.0), (tf.rect.h - 4.0).max(0.0),);
 
         if tf.text.is_empty() {
-            Self::push_text_in_bounds(&tf.placeholder, inner, inner.x, ty, scale, tf.placeholder_color, out);
+            Self::push_text_in_bounds(&tf.placeholder, inner, inner.x, ty, scale, tf.placeholder_color, out, None);
         } else {
-            Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out);
+            Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out, None);
         }
     }
 
-    fn collect_gui_quads(el: &GuiElement, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>) {
+    fn collect_gui_quads(
+        el: &GuiElement,
+        cursor: [f32; 2],
+        out: &mut Vec<GuiQuadInstance>,
+        clip: Option<Rect>
+    ) {
         match el {
             GuiElement::Panel { rect, color, children } => {
-                Self::push_rect(out, rect.x, rect.y, rect.w, rect.h, *color);
+                Self::push_clipped_rect(out, rect.x, rect.y, rect.w, rect.h, *color, clip);
                 for child in children {
-                    Self::collect_gui_quads(child, cursor, out);
+                    Self::collect_gui_quads(child, cursor, out, clip);
+                }
+            }
+            GuiElement::ScrollArea { rect, color, scroll_y, content_height, scale, children } => {
+                Self::push_clipped_rect(out, rect.x, rect.y, rect.w, rect.h, *color, clip);
+                let child_clip = Some(match clip {
+                    Some(c) => Rect::new(
+                        rect.x.max(c.x),
+                        rect.y.max(c.y),
+                        (rect.x + rect.w).min(c.x + c.w) - rect.x.max(c.x),
+                        (rect.y + rect.h).min(c.y + c.h) - rect.y.max(c.y),
+                    ),
+                    None => *rect,
+                });
+                for child in children {
+                    Self::collect_gui_quads(child, cursor, out, child_clip);
+                }
+                if *content_height > rect.h && *content_height > 0.0 {
+                    let bar_w = 6.0 * scale.max(0.5);
+                    let bar_x = rect.x + rect.w - bar_w - 2.0 * scale.max(0.5);
+                    let ratio = (rect.h / *content_height).clamp(0.15, 1.0);
+                    let thumb_h = rect.h * ratio;
+                    let max_scroll = (*content_height - rect.h).max(1.0);
+                    let thumb_y = rect.y + (*scroll_y / max_scroll).clamp(0.0, 1.0) * (rect.h - thumb_h);
+                    Self::push_clipped_rect(out, bar_x, thumb_y, bar_w, thumb_h, [0.55, 0.58, 0.65, 0.85], child_clip);
                 }
             }
             GuiElement::Button(btn) => {
-                let hovered = btn.rect.contains(cursor[0], cursor[1]);
+                let can_hover = clip.is_none_or(|c| c.contains(cursor[0], cursor[1]));
+                let hovered = can_hover && btn.rect.contains(cursor[0], cursor[1]);
                 let col = if hovered { btn.hover_color } else { btn.color };
-                Self::push_rect(out, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, col);
-                Self::push_centered_text(&btn.label, btn.rect, 2.0, btn.text_color, out);
+                Self::push_clipped_rect(out, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, col, clip);
+                Self::push_centered_text(&btn.label, btn.rect, btn.text_scale, btn.text_color, out, clip);
             }
             GuiElement::Slider(slider) => {
+                let s = slider.scale.max(0.5);
+                let txt_scale = 2.0 * s;
+                let small_scale = 1.5 * s;
+                if !slider.label.is_empty() {
+                    let lbl_rect = Rect::new(slider.track.x, slider.track.y - 22.0 * s, slider.track.w * 0.6, 18.0 * s);
+                    Self::push_text_in_bounds(&slider.label, lbl_rect, lbl_rect.x, lbl_rect.y + 2.0 * s, txt_scale, slider.label_color, out, clip);
+                }
+                if slider.show_value {
+                    let val_str = slider.format_number(slider.value);
+                    let val_rect = Rect::new(slider.track.x  + slider.track.w * 0.5, slider.track.y - 22.0 * s, slider.track.w * 0.5, 18.0 * s);
+                    let val_w = (val_str.chars().count() as f32 * 6.0 - 1.0) * txt_scale;
+                    Self::push_text_in_bounds(&val_str, val_rect, val_rect.x + val_rect.w - val_w, val_rect.y + 2.0 * s, txt_scale, slider.value_color, out, clip);
+                }
                 let t = slider.normalized();
                 let fill_w = slider.track.w * t;
-                let knob_w = 12.0;
-                let knob_h = slider.track.h + 10.0;
+                let knob_w = 12.0 * s;
+                let knob_h = slider.track.h + 10.0 * s;
                 let knob_x = (slider.track.x + fill_w - knob_w * 0.5).clamp(slider.track.x, slider.track.x + slider.track.w - knob_w);
                 let knob_y = slider.track.y + (slider.track.h - knob_h) * 0.5;
 
-                Self::push_rect(out, slider.track.x, slider.track.y, slider.track.w, slider.track.h, slider.track_color);
+                Self::push_clipped_rect(out, slider.track.x, slider.track.y, slider.track.w, slider.track.h, slider.track_color, clip);
                 if fill_w > 0.0 {
-                    Self::push_rect(out, slider.track.x, slider.track.y, fill_w, slider.track.h, slider.fill_color);
+                    Self::push_clipped_rect(out, slider.track.x, slider.track.y, fill_w, slider.track.h, slider.fill_color, clip);
                 }
-                Self::push_rect(out, knob_x, knob_y, knob_w, knob_h, slider.knob_color);
+                Self::push_clipped_rect(out, knob_x, knob_y, knob_w, knob_h, slider.knob_color, clip);
+
+                if slider.show_min_max {
+                    let min_str = slider.format_number(slider.min);
+                    let max_str = slider.format_number(slider.max);
+                    let bounds_y = knob_y + knob_h + 4.0 * s;
+                    let min_rect = Rect::new(slider.track.x, bounds_y, slider.track.w * 0.5, 14.0 * s);
+                    let max_rect = Rect::new(slider.track.x + slider.track.w * 0.5, bounds_y, slider.track.w * 0.5, 14.0 * s);
+                    let max_w = (max_str.chars().count() as f32 * 6.0 - 1.0) * small_scale;
+                    Self::push_text_in_bounds(&min_str, min_rect, min_rect.x, min_rect.y, 1.5, slider.value_color, out, clip);
+                    Self::push_text_in_bounds(&max_str, max_rect, max_rect.x + max_rect.w - max_w, max_rect.y, 1.5, slider.value_color, out, clip);
+                }
             }
             GuiElement::TextField(tf) => {
                 Self::push_text_field_quads(tf, out);
             }
             GuiElement::Label(lbl) => {
-                Self::push_label_quads(lbl, out);
+                Self::push_label_quads(lbl, out, clip);
             }
         }
     }
 
     fn push_crosshair_quads(&self, out: &mut Vec<GuiQuadInstance>) {
+        let s = compute_gui_scale(self.config.width as f32, self.config.height as f32);
         let cx = self.config.width as f32 * 0.5;
         let cy = self.config.height as f32 * 0.5;
-        let arm_len = 10.0;
-        let thickness = 2.0;
+        let arm_len = 10.0 * s;
+        let thickness = 2.0 * s;
         let color = [1.0, 1.0, 1.0, 0.9];
 
         Self::push_rect(out, cx - arm_len, cy - thickness * 0.5, arm_len * 2.0, thickness, color);
         Self::push_rect(out, cx - thickness * 0.5, cy - arm_len, thickness, arm_len * 2.0, color);
     }
 
-    fn snap_point_to_occlusion(
+    fn first_occluding_hit(
         cam_pos: glam::Vec3,
         target_pt: glam::Vec3,
         target_block: [i32; 3],
         world: &World,
-    ) -> glam::Vec3 {
+    ) -> Option<glam::Vec3> {
         let delta = target_pt - cam_pos;
         let seg_len = delta.length();
         if seg_len < 1e-4 {
-            return target_pt;
+            return None;
         }
         let dir = delta / seg_len;
 
@@ -576,24 +655,24 @@ impl Renderer {
         } else {
             f32::INFINITY
         };
-
+        
+        let stop_t = (seg_len - 0.02).max(0.0);
         let mut t_current = 0.0_f32;
         loop {
-            if [x, y, z] != target_block && world.is_solid_at(x, y, z) {
-                let hit_dist = (t_current - 0.003).clamp(0.0, seg_len);
-                return cam_pos + dir * hit_dist;
+            if [x, y, z] != target_block && world.is_solid_at(x, y, z){
+                return Some(cam_pos + dir * t_current);
             }
 
             if t_max_x < t_max_y {
                 if t_max_x < t_max_z  {
-                    if t_max_x >= seg_len {
+                    if t_max_x >= stop_t {
                         break;
                     }
                     t_current = t_max_x;
                     x += step_x;
                     t_max_x += t_delta_x;
                 } else {
-                    if t_max_z >= seg_len {
+                    if t_max_z >= stop_t {
                         break;
                     }
                     t_current = t_max_z;
@@ -601,14 +680,14 @@ impl Renderer {
                     t_max_z += t_delta_z;
                 }
             } else if t_max_y < t_max_z {
-                if t_max_y >= seg_len {
+                if t_max_y >= stop_t {
                     break;
                 }
                 t_current = t_max_y;
                 y += step_y;
                 t_max_y += t_delta_y;
             } else {
-                if t_max_z >= seg_len {
+                if t_max_z >= stop_t {
                     break;
                 }
                 t_current = t_max_z;
@@ -616,7 +695,7 @@ impl Renderer {
                 t_max_z += t_delta_z;
             }
         }
-        target_pt
+        None
     }
 
     // fn is_point_occluded_by_other_block(
@@ -677,6 +756,7 @@ impl Renderer {
         let vp = camera.build_view_projection_matrix();
         let w = self.config.width as f32;
         let h = self.config.height as f32;
+        let s = compute_gui_scale(w, h);
 
         let eps = 0.002;
         let min_b = glam::Vec3::new(
@@ -716,7 +796,7 @@ impl Renderer {
         let mut visible_edge_mask = [false; 12];
         for (face_center, normal, edge_ids) in faces {
             let to_cam = camera.position - face_center;
-            if to_cam.dot(normal) > 0.0 {
+            if to_cam.dot(normal) > 1e-4 {
                 for &eid in &edge_ids {
                     visible_edge_mask[eid] = true;
                 }
@@ -742,9 +822,11 @@ impl Renderer {
             (0, 4), (1, 5), (2, 6), (3, 7),
         ];
 
-        let edge_color = [0.0, 0.0, 0.0, 0.96];
-        let thickness = 2.5;
-        let sub_steps = 48usize;
+        let outer_color = [0.04, 0.08, 0.10, 0.92];
+        let inner_color = [0.45, 0.95, 1.0, 0.95];
+        let outer_thickness = 3.5 * s.max(0.75);
+        let inner_thickness = 1.6 * s.max(0.75);
+        let sub_steps = 64usize;
 
         for (idx, (a, b)) in EDGES.iter().enumerate() {
             if !visible_edge_mask[idx] {
@@ -753,30 +835,19 @@ impl Renderer {
             let p0_3d = corners[*a];
             let p1_3d = corners[*b];
 
-            for s in 0..sub_steps {
-                let t0 = s as f32 / sub_steps as f32;
-                let t1 = (s + 1) as f32 / sub_steps as f32;
+            for step in 0..sub_steps {
+                let t0 = step as f32 / sub_steps as f32;
+                let t1 = (step + 1) as f32 / sub_steps as f32;
                 let pt0 = p0_3d.lerp(p1_3d, t0);
                 let pt1 = p0_3d.lerp(p1_3d, t1);
-                let snapped_0 = Self::snap_point_to_occlusion(
-                    camera.position,
-                    pt0,
-                    target_block,
-                    world,
-                );
-                let snapped_1 = Self::snap_point_to_occlusion(
-                    camera.position,
-                    pt1,
-                    target_block,
-                    world,
-                );
 
-                if snapped_0.distance_squared(pt0) > 1e-6 || snapped_1.distance_squared(pt1) > 1e-6 {
+                if Self::first_occluding_hit(camera.position, pt0, target_block, world).is_some() || Self::first_occluding_hit(camera.position, pt1, target_block, world).is_some() {
                     continue;
                 }
 
-                if let (Some(s0), Some(s1)) = (project(snapped_0), project(snapped_1)) {
-                    Self::push_oriented_segment(s0, s1, thickness, edge_color, out);
+                if let (Some(s0), Some(s1)) = (project(pt0), project(pt1)) {
+                    Self::push_oriented_segment(s0, s1, outer_thickness, outer_color, out);
+                    Self::push_oriented_segment(s0, s1, inner_thickness, inner_color, out);
                 }
             }
         }
@@ -804,7 +875,7 @@ impl Renderer {
                 self.push_target_block_highlight_quads(camera, world, tb, &mut gui_instances);
             }
         } else if let Some(root) = gui_root {
-            Self::collect_gui_quads(root, cursor_pos, &mut gui_instances);
+            Self::collect_gui_quads(root, cursor_pos, &mut gui_instances, None);
         }
 
         let output = self.surface.get_current_texture()?;

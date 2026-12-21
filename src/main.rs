@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -275,6 +275,15 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 if !self.paused {
                     self.set_paused(true);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.paused {
+                    let scroll_y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 36.0,
+                    };
+                    self.gui.on_scroll(scroll_y, self.camera.fov_degrees, &self.keybinds);
                 }
             }
             WindowEvent::Resized(physical_size) => {
