@@ -101,14 +101,12 @@ impl App {
         self.pressed_keys.clear();
         if let Some(window) = &self.window {
             let size = window.inner_size();
+            let w = size.width.max(1) as f32;
+            let h = size.height.max(1) as f32;
+            self.camera.aspect = w / h;
             if self.screen_mode == ScreenMode::Paused {
                 self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds);
-                self.gui.relayout_with_keybinds(
-                    size.width.max(1) as f32,
-                    size.height.max(1) as f32,
-                    self.camera.fov_degrees,
-                    &self.keybinds,
-                );
+                self.gui.relayout_with_keybinds(w, h, self.camera.fov_degrees, &self.keybinds);
             }
             Self::apply_cursor_state(window, self.screen_mode);
             window.request_redraw();

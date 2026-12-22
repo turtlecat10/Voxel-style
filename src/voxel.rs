@@ -2,6 +2,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::collections::HashMap;
 
+pub const BLOCK_TEX_SIZE: usize = 16;
+
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNK_SIZE_PADDED: usize = 18;
 pub const RENDER_RADIUS: i32 = 10;
@@ -23,6 +25,47 @@ impl BlockKind {
             Self::Stone => "STONE BLOCK",
             _ => "",
         }
+    }
+
+    pub const fn face_palette(self, is_top: bool) -> Option<([u8; 4], [u8; 4])> {
+        match self {
+            Self::Grass => {
+                if is_top {
+                    Some(([65, 152, 40, 255], [55, 135, 32, 255]))
+                } else {
+                    Some(([115, 82, 56, 255], [65, 152, 40, 255]))
+                }
+            }
+            Self::Dirt => Some(([115, 82, 56, 255], [98, 68, 45, 255])),
+            Self::Stone => Some(([125, 125, 125, 255], [105, 105, 105, 255])),
+            Self::Air => None,
+            _ => Some(([160, 32, 240, 255], [0, 0, 0, 255])),
+        }
+    }
+
+    pub fn generate_face_pixels(self, is_top: bool) -> Option<[[[f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE]> {
+        let (primary, secondary) = self.face_palette(is_top)?;
+        let is_grass_size = matches!(self, Self::Grass) && !is_top;
+        let mut grid = [[[0.0_f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE];
+
+        for y in 0..BLOCK_TEX_SIZE {
+            for x in 0..BLOCK_TEX_SIZE {
+                let rgba = if is_grass_size && y < 4 {
+                    secondary
+                } else if (x + y) % 2 == 0 {
+                    primary
+                } else {
+                    secondary
+                };
+                grid[y][x] = [
+                    rgba[0] as f32 / 255.0,
+                    rgba[1] as f32 / 255.0,
+                    rgba[2] as f32 / 255.0,
+                    rgba[3] as f32 / 255.0,
+                ];
+            }
+        }
+        Some(grid)
     }
 
     pub const fn icon_cube_colors(self) -> Option<([f32; 4], [f32; 4], [f32; 4])> {

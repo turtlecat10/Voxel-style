@@ -12,7 +12,7 @@ const BASE_GUI_HEIGHT: f32 = 720.0;
 pub fn compute_gui_scale(width: f32, height: f32) -> f32 {
     let sx = width.max(1.0) / BASE_GUI_WIDTH;
     let sy = height.max(1.0) / BASE_GUI_HEIGHT;
-    sx.min(sy).floor().max(1.0)
+    sx.min(sy).max(1.0)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -36,24 +36,36 @@ pub fn hotbar_slot_rects(width: f32, height: f32) -> [Rect; HOTBAR_SLOTS] {
 }
 
 pub fn inventory_grid_rects(width: f32, height: f32) -> ([Rect; INVENTORY_SLOTS], Rect) {
-    let s = compute_gui_scale(width, height);
-    let slot_size = 44.0 * s;
-    let gap = 4.0 * s;
-    let hotbar_gap = 12.0 * s;
-    
-    let grid_w = INVENTORY_COLS as f32 * slot_size + (INVENTORY_COLS - 1) as f32 * gap;
-    let row_h = INVENTORY_ROWS as f32 * slot_size + (INVENTORY_ROWS - 1) as f32 * gap + hotbar_gap;
+    let target_panel_h = (height * 0.75).max(180.0);
+    let base_s = compute_gui_scale(width, height);
 
-    let pad_x = 18.0 * s;
-    let pad_top = 36.0 * s;
-    let pad_bottom = 18.0 * s;
+    let pad_top_ratio = 36.0 / 260.0;
+    let pad_bottom_ratio = 18.0 / 260.0;
+    let hotbar_gap_ratio = 12.0 / 260.0;
+    let gap_ratio = 4.0 / 260.0;
+    let slot_ratio = 44.0 / 260.0;
 
-    let panel_w = grid_w + pad_x * 2.0;
-    let panel_h = row_h + pad_top + pad_bottom;
-    let panel_x = (width - panel_w) * 0.5;
-    let panel_y = (height - panel_h) * 0.5;
+    let denom_h = (INVENTORY_ROWS as f32) * slot_ratio + ((INVENTORY_ROWS - 1) as f32) * gap_ratio + hotbar_gap_ratio + pad_top_ratio + pad_bottom_ratio;
 
-    let origin_x = panel_x + pad_x;
+    let height_unit = target_panel_h / denom_h.max(1.0);
+    let raw_slot_size = height_unit * slot_ratio;
+    let max_width_slot = (((width - 32.0).max(80.0)) / (INVENTORY_COLS as f32 * (1.0 + gap_ratio / slot_ratio))).max(16.0);
+    let slot_size = raw_slot_size.max(44.0 * base_s).min(max_width_slot).max(16.0);
+    let gap = (slot_size * (gap_ratio / slot_ratio)).max(2.0);
+    let hotbar_gap = (slot_size * (hotbar_gap_ratio / slot_ratio)).max(6.0);
+    let pad_top = (slot_size * (pad_top_ratio / slot_ratio)).max(24.0);
+    let pad_bottom = (slot_size * (pad_bottom_ratio / slot_ratio)).max(12.0);
+
+    let grid_w = INVENTORY_COLS as f32 * slot_size + (INVENTORY_COLS -1) as f32 * gap;
+    let max_pad_x = ((width - 24.0) - grid_w).max(8.0) * 0.5;
+    let pad_x = (slot_size * (18.0 / 44.0)).min(max_pad_x).max(8.0);
+
+    let panel_w = (grid_w + pad_x * 2.0).min(width.max(1.0));
+    let panel_h = target_panel_h.min(height.max(1.0));
+    let panel_x = ((width - panel_w) * 0.5).round();
+    let panel_y = ((height - panel_h) * 0.5).round();
+
+    let origin_x = panel_x + (panel_w - grid_w) * 0.5;
     let origin_y = panel_y + pad_top;
 
     let rects = std::array::from_fn(|idx| {
@@ -412,17 +424,17 @@ impl GuiState {
 
     pub fn make_pause_root(width: f32, height: f32, current_fov: f32) -> GuiElement {
         let s = compute_gui_scale(width, height);
-        let panel_w = 340.0 * s;
-        let panel_h = 260.0 * s;
-        let panel_x = (width - panel_w) * 0.5;
-        let panel_y = (height - panel_h) * 0.5;
+        let panel_w = (340.0 * s).min((width - 24.0).max(160.0));
+        let panel_h = (260.0 * s).min((height - 24.0).max(160.0));
+        let panel_x = ((width - panel_w) * 0.5).round();
+        let panel_y = ((height - panel_h) * 0.5).round();
 
-        let slider_w = 260.0 * s;
+        let slider_w = (260.0 * s).min((panel_w - 32.0).max(80.0));
         let slider_h = 14.0 * s;
         let slider_x = panel_x + (panel_w - slider_w) * 0.5;
         let slider_y = panel_y + 52.0 * s;
 
-        let btn_w = 220.0 * s;
+        let btn_w = (220.0 * s).min((panel_w - 32.0).max(80.0));
         let btn_h = 40.0 * s;
         let btn_x = panel_x + (panel_w - btn_w) * 0.5;
         let resume_y = panel_y + 104.0 * s;
@@ -487,10 +499,10 @@ impl GuiState {
         hitboxes: &mut Vec<KeybindNameHitbox>,
     ) -> GuiElement {
         let s = compute_gui_scale(width, height);
-        let panel_w = 720.0 * s;
-        let panel_h = 440.0 * s;
-        let panel_x = (width - panel_w) * 0.5;
-        let panel_y = (height - panel_h) * 0.5;
+        let panel_w = (720.0 * s).min((width - 24.0).max(240.0));
+        let panel_h = (440.0 * s).min((height - 24.0).max(220.0));
+        let panel_x = ((width - panel_w) * 0.5).round();
+        let panel_y = ((height - panel_h) * 0.5).round();
         let row_h = BASE_KEYBIND_ROW_H * s;
         let row_gap = BASE_KEYBIND_ROW_GAP * s;
 
@@ -503,7 +515,8 @@ impl GuiState {
             centered: true,
         }));
 
-        let list_rect = Rect::new(panel_x + 14.0 * s, panel_y + 52.0 * s, panel_w - 28.0 * s, 272.0 * s);
+        let list_h = (272.0 * s).min((panel_h - 140.0 * s).max(80.0));
+        let list_rect = Rect::new(panel_x + 14.0 * s, panel_y + 52.0 * s, (panel_w - 28.0 * s).max(120.0), list_h);
         let mut row_elements = Vec::new();
         let count = KeybindAction::ALL.len() as f32;
         let content_height = if count > 0.0 {

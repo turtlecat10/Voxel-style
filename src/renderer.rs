@@ -4,9 +4,9 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::camera::Camera;
-use crate::gui::{compute_gui_scale, GuiElement, GuiLabel, GuiTextField, Rect, hotbar_slot_rects, inventory_grid_rects, ScreenMode,};
+use crate::gui::{compute_gui_scale, GuiElement, GuiLabel, GuiTextField, Rect, hotbar_slot_rects, inventory_grid_rects, ScreenMode};
 use crate::inventory::{Inventory, ItemStack, HOTBAR_SLOTS, HOTBAR_START_INDEX, INVENTORY_SLOTS};
-use crate::voxel::{VoxelVertex, World, BlockKind};
+use crate::voxel::{VoxelVertex, World, BlockKind, BLOCK_TEX_SIZE};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod,  bytemuck::Zeroable)]
@@ -559,20 +559,22 @@ impl Renderer {
                 }
                 if slider.show_value {
                     let val_str = slider.format_number(slider.value);
+                    let px_scale = txt_scale.round().max(1.0);
+                    let val_w = (val_str.chars().count() as f32 * 6.0 - 1.0) * px_scale;
                     let val_rect = Rect::new(
                         slider.track.x + slider.track.w * 0.5,
                         slider.track.y - 22.0 * s,
                         slider.track.w * 0.5,
                         18.0 * s
                     );
-                    let val_w = (val_str.chars().count() as f32 * 6.0 - 1.0) * txt_scale;
+                    let start_x = (val_rect.x + val_rect.w - val_w).max(val_rect.x);
                     Self::push_text_in_bounds(
                         &val_str, 
                         val_rect, 
-                        val_rect.x + val_rect.w - val_w, 
+                        start_x,
                         val_rect.y + 2.0 * s,
                         txt_scale, 
-                        slider.value_color, 
+                        slider.value_color,
                         out, 
                         clip,
                     );
@@ -594,11 +596,18 @@ impl Renderer {
                     let min_str = slider.format_number(slider.min);
                     let max_str = slider.format_number(slider.max);
                     let bounds_y = knob_y + knob_h + 4.0 * s;
-                    let min_rect = Rect::new(slider.track.x, bounds_y, slider.track.w * 0.5, 14.0 * s);
-                    let max_rect = Rect::new(slider.track.x + slider.track.w * 0.5, bounds_y, slider.track.w * 0.5, 14.0 * s);
-                    let max_w = (max_str.chars().count() as f32 * 6.0 - 1.0) * small_scale;
+
+                    let min_px = small_scale.round().max(1.0);
+                    let max_px = small_scale.round().max(1.0);
+                    let min_w = (min_str.chars().count() as f32 * 6.0) * min_px;
+                    let max_w = (max_str.chars().count() as f32 * 6.0) * max_px;
+
+                    let min_rect = Rect::new(slider.track.x, bounds_y, min_w.max(1.0) + 4.0 * s, 14.0 * s);
+                    let max_x = (slider.track.x + slider.track.w - max_w).max(slider.track.x);
+                    let max_rect = Rect::new(max_x, bounds_y, max_w.max(1.0) + 4.0 * s, 14.0 * s);
+
                     Self::push_text_in_bounds(&min_str, min_rect, min_rect.x, min_rect.y, small_scale, slider.value_color, out, clip);
-                    Self::push_text_in_bounds(&max_str, max_rect, max_rect.x + max_rect.w - max_w, max_rect.y, small_scale, slider.value_color, out, clip);
+                    Self::push_text_in_bounds(&max_str, max_rect, max_x, max_rect.y, small_scale, slider.value_color, out, clip);
                 }
             }
             GuiElement::TextField(tf) => {
@@ -661,13 +670,46 @@ impl Renderer {
         }
     }
 
+    fn push_textured_face(
+        origin: glam::Vec2,
+        u_axis: glam::Vec2,
+        v_axis: glam::Vec2,
+        texels: &[[[f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE],
+        shade: f32,
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let n = BLOCK_TEX_SIZE as f32;
+        for ty in 0..BLOCK_TEX_SIZE {
+            let v0 = ty as f32 / n;
+            let v1 = (ty + 1) as f32 / n;
+            for tx in 0..BLOCK_TEX_SIZE {
+                let u0 = tx as f32 / n;
+                let u1 = (tx + 1) as f32 / n;
+
+                let p0 = origin + u_axis * u0 + v_axis * v0;
+                let p1 = origin + u_axis * u1 + v_axis * v0;
+                let p2 = origin + u_axis * u1 + v_axis * v1;
+                let p3 = origin + u_axis * u0 + v_axis * v1;
+
+                let base = texels[ty][tx];
+                let shaded = [
+                    (base[0] * shade).clamp(0.0, 1.0),
+                    (base[1] * shade).clamp(0.0, 1.0),
+                    (base[2] * shade).clamp(0.0, 1.0),
+                    base[3],
+                ];
+                Self::push_convex_quad(p0, p1, p2, p3, shaded, out);
+            }
+        }
+    }
+
     fn push_isometric_item_icon(
         kind: BlockKind,
         slot: Rect,
         s: f32,
         out: &mut Vec<GuiQuadInstance>,
     ) {
-        let Some((top_col, left_col, right_col)) = kind.icon_cube_colors() else {
+        let (Some(top_tex), Some(side_tex)) = (kind.generate_face_pixels(true), kind.generate_face_pixels(false)) else {
             return;
         };
 
@@ -686,9 +728,9 @@ impl Renderer {
         let front_bot = glam::Vec2::new(front_c.x, front_c.y + edge_h);
         let left_bot = glam::Vec2::new(left_c.x, left_c.y + edge_h);
 
-        Self::push_convex_quad(top_c, right_c, front_c, left_c, top_col, out);
-        Self::push_convex_quad(left_c, front_c, front_bot, left_bot, left_col, out);
-        Self::push_convex_quad(front_c, right_c, right_bot, front_bot, right_col, out);
+        Self::push_textured_face(top_c, right_c - top_c, left_c - top_c, &top_tex, 1.0, out);
+        Self::push_textured_face(left_c, front_c - left_c, left_bot - left_c, &side_tex , 0.84, out);
+        Self::push_textured_face(front_c, right_c - front_c, front_bot - front_c, &side_tex, 0.68, out);
 
         let outline_col = [0.06, 0.07, 0.09, 0.92];
         let lw = (1.15 * s).max(1.0);
