@@ -15,6 +15,38 @@ pub enum BlockKind {
     Stone = 3,
 }
 
+impl BlockKind {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Grass => "GRASS BLOCK",
+            Self::Dirt => "DIRT BLOCK",
+            Self::Stone => "STONE BLOCK",
+            _ => "",
+        }
+    }
+
+    pub const fn icon_cube_colors(self) -> Option<([f32; 4], [f32; 4], [f32; 4])> {
+        match self {
+            Self::Grass => Some((
+                [0.34, 0.76, 0.25, 1.0],
+                [0.46, 0.31, 0.19, 1.0],
+                [0.33, 0.22, 0.13, 1.0],
+            )),
+            Self::Dirt => Some((
+                [0.54, 0.36, 0.22, 1.0],
+                [0.45, 0.30, 0.18, 1.0],
+                [0.34, 0.22, 0.13, 1.0],
+            )),
+            Self::Stone => Some((
+                [0.62, 0.62, 0.66, 1.0],
+                [0.50, 0.50, 0.54, 1.0],
+                [0.38, 0.38, 0.42, 1.0],
+            )),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Block{
     pub kind: BlockKind,

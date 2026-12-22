@@ -5,6 +5,7 @@ mod mesher;
 mod player;
 mod renderer;
 mod voxel;
+mod inventory;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,12 +18,13 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use camera::Camera;
-use gui::{GuiAction, GuiState};
+use gui::{inventory_grid_rects, GuiAction, GuiState, ScreenMode};
+use inventory::Inventory;
 use keybinds::Keybinds;
 use mesher::ChunkMeshCache;
 use player::{Player, TICK_DT};
 use renderer::Renderer;
-use voxel::{Block, World};
+use voxel::{Block, World, BlockKind};
 
 const MAX_NEW_CHUNKS_PER_FRAME: usize = 8;
 
@@ -33,12 +35,13 @@ struct App {
     mesh_caches: HashMap<(i32, i32), ChunkMeshCache>,
     gui: GuiState,
     keybinds: Keybinds,
+    inventory: Inventory,
     player: Player,  
     camera: Camera,
     pressed_keys: HashSet<KeyCode>,
     last_time: Instant,
     tick_accumulator: f32,
-    paused: bool,
+    screen_mode: ScreenMode,
     has_pending_chunks: bool,
 }
 
@@ -61,12 +64,13 @@ impl App {
             mesh_caches,
             gui,
             keybinds: Keybinds::default(),
+            inventory: Inventory::new(),
             player,
             camera,
             pressed_keys: HashSet::new(),
             last_time: Instant::now(),
             tick_accumulator: 0.0,
-            paused: false,
+            screen_mode: ScreenMode::Playing,
             has_pending_chunks,
         }
     }
@@ -77,8 +81,8 @@ impl App {
         let _ = window.set_cursor_position(center);
     }
 
-    fn apply_cursor_state(window: &Window, paused: bool) {
-        if paused {
+    fn apply_cursor_state(window: &Window, mode: ScreenMode) {
+        if mode != ScreenMode::Playing {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
         } else {
@@ -90,14 +94,14 @@ impl App {
         }
     }
 
-    fn set_paused(&mut self, paused: bool){
-        self.paused = paused;
+    fn set_screen_mode(&mut self, mode: ScreenMode){
+        self.screen_mode = mode;
         self.last_time = Instant::now();
         self.tick_accumulator = 0.0;
         self.pressed_keys.clear();
         if let Some(window) = &self.window {
             let size = window.inner_size();
-            if self.paused {
+            if self.screen_mode == ScreenMode::Paused {
                 self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds);
                 self.gui.relayout_with_keybinds(
                     size.width.max(1) as f32,
@@ -106,14 +110,34 @@ impl App {
                     &self.keybinds,
                 );
             }
-            Self::apply_cursor_state(window, self.paused);
+            Self::apply_cursor_state(window, self.screen_mode);
             window.request_redraw();
+        }
+    }
+
+    fn toggle_inventory(&mut self) {
+        match self.screen_mode {
+            ScreenMode::Playing => self.set_screen_mode(ScreenMode::Inventory),
+            ScreenMode::Inventory => self.set_screen_mode(ScreenMode::Playing),
+            ScreenMode::Paused => {}
+        }
+    }
+
+    fn handle_escape_pressed(&mut self) {
+        match self.screen_mode {
+            ScreenMode::Playing => self.set_screen_mode(ScreenMode::Paused),
+            ScreenMode::Inventory => self.set_screen_mode(ScreenMode::Playing),
+            ScreenMode::Paused => {
+                if !self.gui.step_back_one_layer(self.camera.fov_degrees, &self.keybinds) {
+                    self.set_screen_mode(ScreenMode::Playing);
+                }
+            }
         }
     }
 
     fn apply_gui_action(&mut self, action: GuiAction) {
         match action {
-            GuiAction::Resume => self.set_paused(false),
+            GuiAction::Resume => self.set_screen_mode(ScreenMode::Playing),
             GuiAction::SetFov(fov) => {
                 self.camera.set_fov_degrees(fov);
                 if let Some(renderer) = &self.renderer {
@@ -197,7 +221,7 @@ impl App {
         let frame_dt = (now - self.last_time).as_secs_f32().min(0.25);
         self.last_time = now;
 
-        if self.paused {
+        if self.screen_mode != ScreenMode::Playing {
             return;
         }
 
@@ -244,7 +268,7 @@ impl ApplicationHandler for App {
             ));
 
             self.last_time = Instant::now();
-            Self::apply_cursor_state(&window, self.paused);
+            Self::apply_cursor_state(&window, self.screen_mode);
             window.request_redraw();
 
             self.window = Some(window);
@@ -253,7 +277,7 @@ impl ApplicationHandler for App {
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
-        if self.paused {
+        if self.screen_mode != ScreenMode::Playing {
             return;
         }
 
@@ -273,18 +297,24 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {
-                if !self.paused {
-                    self.set_paused(true);
+                if self.screen_mode == ScreenMode::Playing {
+                    self.set_screen_mode(ScreenMode::Paused);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.paused {
-                    let scroll_y = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y,
-                        MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 36.0,
-                    };
-                    self.gui.on_scroll(scroll_y, self.camera.fov_degrees, &self.keybinds);
+                let scroll_y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) / 36.0,
+                };
+                match self.screen_mode {
+                    ScreenMode::Paused => {
+                        self.gui.on_scroll(scroll_y, self.camera.fov_degrees, &self.keybinds);
+                    }
+                    ScreenMode::Playing | ScreenMode::Inventory => {
+                        self.inventory.scroll_hotbar(scroll_y);
+                    }
                 }
+                // self.gui.on_scroll(scroll_y, self.camera.fov_degrees, &self.keybinds);
             }
             WindowEvent::Resized(physical_size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -295,12 +325,13 @@ impl ApplicationHandler for App {
                     }
                 }
                 self.gui.relayout_with_keybinds(physical_size.width.max(1) as f32, physical_size.height.max(1) as f32, self.camera.fov_degrees, &self.keybinds,);
-                if !self.paused && let Some(window) = &self.window {
+                if self.screen_mode == ScreenMode::Playing && let Some(window) = &self.window {
                     Self::center_cursor(window);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.paused && let Some(action) = self.gui.on_cursor_moved(
+                self.gui.cursor_pos = [position.x as f32, position.y as f32];
+                if self.screen_mode == ScreenMode::Paused && let Some(action) = self.gui.on_cursor_moved(
                     position.x as f32,
                     position.y as f32,
                     Instant::now(),
@@ -317,22 +348,44 @@ impl ApplicationHandler for App {
             } => {
                 match state {
                     ElementState::Pressed => {
-                        if self.paused {
-                            let pos = self.gui.cursor_pos;
-                            if let Some(action) = self.gui.on_mouse_press(pos[0], pos[1]) {
-                                self.apply_gui_action(action);
+                        match self.screen_mode {
+                            ScreenMode::Paused => {
+                                let pos = self.gui.cursor_pos;
+                                if let Some(action) = self.gui.on_mouse_press(pos[0], pos[1]) {
+                                    self.apply_gui_action(action);
+                                }
                             }
-                        } else if let Some((bx, by, bz)) = self.player.raycast_target_block(&self.world, 6.0) {
-                            self.world.set_block(bx, by, bz, Block::air());
-                            self.refresh_chunk_mesh_if_dirty();
+                            ScreenMode::Inventory => {
+                                if let Some(window) = &self.window {
+                                    let size = window.inner_size();
+                                    let w = size.width.max(1) as f32;
+                                    let h = size.height.max(1) as f32;
+                                    let (rects, _) = inventory_grid_rects(w, h);
+                                    let pos = self.gui.cursor_pos;
+                                    if let Some(idx) = rects.iter().position(|r| r.contains(pos[0], pos[1])) {
+                                        self.inventory.click_slot(idx);
+                                    }
+                                }
+                            }
+                            ScreenMode::Playing => {
+                                if let Some((bx, by, bz)) = self.player.raycast_target_block(&self.world, 6.0) {
+                                    let broken_kind = self.world.get_block(bx, by, bz).map(|b| b.kind).unwrap_or(BlockKind::Air);
+                                    self.world.set_block(bx, by, bz, Block::air());
+                                    if broken_kind != BlockKind::Air {
+                                        self.inventory.add_item(broken_kind, 1);
+                                    }
+                                    self.refresh_chunk_mesh_if_dirty();
+                                }
+                            }
                         }
                     }
                     ElementState::Released => {
-                        if self.paused {
+                        if self.screen_mode == ScreenMode::Paused {
                             self.gui.on_mouse_release();
                         }
                     }
                 }
+                
             }
             WindowEvent::KeyboardInput {
                 event: 
@@ -345,7 +398,7 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                if self.paused && self.gui.is_listening_for_key() {
+                if self.screen_mode == ScreenMode::Paused && self.gui.is_listening_for_key() {
                     if state == ElementState::Pressed {
                         if let Some(target_action) = self.gui.listening_action() {
                             if code != KeyCode::Escape {
@@ -357,15 +410,52 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if state == ElementState::Pressed {
-                    let mut next_paused = self.paused;
-                    let mut pause_setter = |p: bool| next_paused = p;
-                    if self.keybinds.on_key_pressed(code, &mut self.paused, &mut pause_setter) {
-                        self.set_paused(next_paused);
+                    if code == KeyCode::Escape {
+                        self.handle_escape_pressed();
                         return;
+                    }
+
+                    let mut toggle_inv = false;
+                    let mut toggle_pause = false;
+                    let mut selected_slot = None;
+                    if self.keybinds.on_key_pressed(
+                        code,
+                        || toggle_inv = true,
+                        || toggle_pause = true,
+                        |idx| selected_slot = Some(idx),
+                    ) {
+                        if toggle_pause {
+                            self.handle_escape_pressed();
+                        } else if toggle_inv && self.screen_mode != ScreenMode::Paused {
+                            self.toggle_inventory();
+                        } else if let Some(idx) = selected_slot && self.screen_mode != ScreenMode::Paused {
+                            self.inventory.selected_hotbar(idx);
+                        }
+                        return;
+                    }
+
+                    if self.screen_mode != ScreenMode::Paused {
+                        let hotbar_idx = match code {
+                            KeyCode::Digit1 => Some(0),
+                            KeyCode::Digit2 => Some(1),
+                            KeyCode::Digit3 => Some(2),
+                            KeyCode::Digit4 => Some(3),
+                            KeyCode::Digit5 => Some(4),
+                            KeyCode::Digit6 => Some(5),
+                            KeyCode::Digit7 => Some(6),
+                            KeyCode::Digit8 => Some(7),
+                            KeyCode::Digit9 => Some(8),
+                            KeyCode::Digit0 => Some(9),
+                            _ => None,
+                        };
+                        if let Some(idx) = hotbar_idx {
+                            self.inventory.selected_hotbar(idx);
+                            return;
+                        }
                     }
                 }
 
-                if self.paused && self.gui.has_focused_text_field() && state == ElementState::Pressed {
+                if self.screen_mode == ScreenMode::Paused && self.gui.has_focused_text_field() && state == ElementState::Pressed {
                     if code == KeyCode::Backspace {
                         self.gui.on_backspace();
                     } else if let winit::keyboard::Key::Character(s) = logical_key {
@@ -390,9 +480,10 @@ impl ApplicationHandler for App {
                 let target_block = self.player.raycast_target_block(&self.world, 6.0).map(|(x, y, z)| [x, y, z]);
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window){
                     match renderer.render(
-                        self.paused,
+                        self.screen_mode,
                         &self.camera,
                         &self.world,
+                        &self.inventory,
                         target_block,
                         Some(&self.gui.root),
                         self.gui.cursor_pos,

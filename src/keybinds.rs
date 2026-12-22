@@ -11,16 +11,38 @@ pub enum KeybindAction {
     MoveLeft,
     MoveRight,
     Jump,
+    OpenInventory,
+    Hotbar1,
+    Hotbar2,
+    Hotbar3,
+    Hotbar4,
+    Hotbar5,
+    Hotbar6,
+    Hotbar7,
+    Hotbar8,
+    Hotbar9,
+    Hotbar0,
     Pause,
 }
 
 impl KeybindAction {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 17] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
         Self::MoveRight,
         Self::Jump,
+        Self::OpenInventory,
+        Self::Hotbar1,
+        Self::Hotbar2,
+        Self::Hotbar3,
+        Self::Hotbar4,
+        Self::Hotbar5,
+        Self::Hotbar6,
+        Self::Hotbar7,
+        Self::Hotbar8,
+        Self::Hotbar9,
+        Self::Hotbar0,
         Self::Pause,
     ];
 
@@ -31,6 +53,17 @@ impl KeybindAction {
             Self::MoveLeft => KeyCode::KeyA,
             Self::MoveRight => KeyCode::KeyD,
             Self::Jump => KeyCode::Space,
+            Self::OpenInventory => KeyCode::KeyE,
+            Self::Hotbar1 => KeyCode::Digit1,
+            Self::Hotbar2 => KeyCode::Digit2,
+            Self::Hotbar3 => KeyCode::Digit3,
+            Self::Hotbar4 => KeyCode::Digit4,
+            Self::Hotbar5 => KeyCode::Digit5,
+            Self::Hotbar6 => KeyCode::Digit6,
+            Self::Hotbar7 => KeyCode::Digit7,
+            Self::Hotbar8 => KeyCode::Digit8,
+            Self::Hotbar9 => KeyCode::Digit9,
+            Self::Hotbar0 => KeyCode::Digit0,
             Self::Pause => KeyCode::Escape,
         }
     }
@@ -42,6 +75,17 @@ impl KeybindAction {
             Self::MoveLeft => "MOVE LEFT",
             Self::MoveRight => "MOVE RIGHT",
             Self::Jump => "JUMP",
+            Self::OpenInventory => "OPEN INVENTORY",
+            Self::Hotbar1 => "HOTBAR SLOT 1",
+            Self::Hotbar2 => "HOTBAR SLOT 2",
+            Self::Hotbar3 => "HOTBAR SLOT 3",
+            Self::Hotbar4 => "HOTBAR SLOT 4",
+            Self::Hotbar5 => "HOTBAR SLOT 5",
+            Self::Hotbar6 => "HOTBAR SLOT 6",
+            Self::Hotbar7 => "HOTBAR SLOT 7",
+            Self::Hotbar8 => "HOTBAR SLOT 8",
+            Self::Hotbar9 => "HOTBAR SLOT 9",
+            Self::Hotbar0 => "HOTBAR SLOT 0",
             Self::Pause => "PAUSE MENU",
         }
     }
@@ -53,7 +97,34 @@ impl KeybindAction {
             Self::MoveLeft => "STRAFE TO THE LEFT",
             Self::MoveRight => "STRAFE TO THE RIGHT",
             Self::Jump => "JUMP UPWARD WHEN ON GROUND",
+            Self::OpenInventory => "TOGGLE THE INVENTORY SCREEN",
+            Self::Hotbar1 => "SELECT HOTBAR SLOT 1",
+            Self::Hotbar2 => "SELECT HOTBAR SLOT 2",
+            Self::Hotbar3 => "SELECT HOTBAR SLOT 3",
+            Self::Hotbar4 => "SELECT HOTBAR SLOT 4",
+            Self::Hotbar5 => "SELECT HOTBAR SLOT 5",
+            Self::Hotbar6 => "SELECT HOTBAR SLOT 6",
+            Self::Hotbar7 => "SELECT HOTBAR SLOT 7",
+            Self::Hotbar8 => "SELECT HOTBAR SLOT 8",
+            Self::Hotbar9 => "SELECT HOTBAR SLOT 9",
+            Self::Hotbar0 => "SELECT HOTBAR SLOT 0",
             Self::Pause => "TOGGLE THE PAUSE MENU",
+        }
+    }
+
+    pub const fn hotbar_slot_index(self) -> Option<usize> {
+        match self {
+            Self::Hotbar1 => Some(0),
+            Self::Hotbar2 => Some(1),
+            Self::Hotbar3 => Some(2),
+            Self::Hotbar4 => Some(3),
+            Self::Hotbar5 => Some(4),
+            Self::Hotbar6 => Some(5),
+            Self::Hotbar7 => Some(6),
+            Self::Hotbar8 => Some(7),
+            Self::Hotbar9 => Some(8),
+            Self::Hotbar0 => Some(9),
+            _ => None,
         }
     }
 
@@ -77,16 +148,32 @@ impl KeybindAction {
             Self::MoveLeft => *move_input -= right,
             Self::MoveRight => *move_input += right,
             Self::Jump => player.try_jump(),
-            Self::Pause => {
+            Self::OpenInventory | Self::Pause => {
                 let _ = (world, dt);
             }
+            _ => { let _ = (world, dt); }
         }
     }
 
-    pub fn execute_triggered(self, paused: &mut bool, set_paused: &mut impl FnMut(bool)) -> bool {
+    pub fn execute_triggered(
+        self, 
+        toggle_inventory: &mut impl FnMut(),
+        toggle_pause: &mut impl FnMut(),
+        select_hotbar: &mut impl FnMut(usize),
+    ) -> bool {
         match self {
+            Self::OpenInventory => {
+                toggle_inventory();
+                true
+            }
             Self::Pause => {
-                set_paused(!*paused);
+                toggle_pause();
+                true
+            }
+            other if other.hotbar_slot_index().is_some() => {
+                if let Some(idx) = other.hotbar_slot_index() {
+                    select_hotbar(idx);
+                }
                 true
             }
             _ => false,
@@ -111,6 +198,16 @@ pub fn keycode_display_name(code: KeyCode) -> String {
         KeyCode::ArrowDown => "DOWN".to_string(),
         KeyCode::ArrowLeft => "LEFT".to_string(),
         KeyCode::ArrowRight => "RIGHT".to_string(),
+        KeyCode::Digit0 => "0".to_string(),
+        KeyCode::Digit1 => "1".to_string(),
+        KeyCode::Digit2 => "2".to_string(),
+        KeyCode::Digit3 => "3".to_string(),
+        KeyCode::Digit4 => "4".to_string(),
+        KeyCode::Digit5 => "5".to_string(),
+        KeyCode::Digit6 => "6".to_string(),
+        KeyCode::Digit7 => "7".to_string(),
+        KeyCode::Digit8 => "8".to_string(),
+        KeyCode::Digit9 => "9".to_string(),
         other => format!("{other:?}").to_ascii_uppercase(),
     }
 }
@@ -150,11 +247,12 @@ impl Keybinds {
     pub fn on_key_pressed(
         &self,
         code: KeyCode,
-        paused: &mut bool,
-        mut set_paused: impl FnMut(bool),
+        mut toggle_inventory: impl FnMut(),
+        mut toggle_pause: impl FnMut(),
+        mut select_hotbar: impl FnMut(usize),
     ) -> bool {
         for &action in &KeybindAction::ALL {
-            if self.key_for(action) == code && action.execute_triggered(paused, &mut set_paused) {
+            if self.key_for(action) == code && action.execute_triggered(&mut toggle_inventory, &mut toggle_pause, &mut select_hotbar) {
                 return true;
             }
         }

@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::keybinds::{keycode_display_name, KeybindAction, Keybinds};
+use crate::inventory::{HOTBAR_SLOTS, INVENTORY_COLS, INVENTORY_ROWS, INVENTORY_SLOTS};
 
 const HOVER_DESCRIPTION_DELAY: Duration = Duration::from_secs(1);
 const BASE_KEYBIND_ROW_H: f32 = 42.0;
@@ -9,9 +10,65 @@ const BASE_GUI_WIDTH: f32 = 1280.0;
 const BASE_GUI_HEIGHT: f32 = 720.0;
 
 pub fn compute_gui_scale(width: f32, height: f32) -> f32 {
-    let sx = (width.max(1.0) / BASE_GUI_WIDTH).max(0.5);
-    let sy = (height.max(1.0) / BASE_GUI_HEIGHT).max(0.5);
-    sx.min(sy)
+    let sx = width.max(1.0) / BASE_GUI_WIDTH;
+    let sy = height.max(1.0) / BASE_GUI_HEIGHT;
+    sx.min(sy).floor().max(1.0)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScreenMode {
+    Playing,
+    Inventory,
+    Paused,
+}
+
+pub fn hotbar_slot_rects(width: f32, height: f32) -> [Rect; HOTBAR_SLOTS] {
+    let s = compute_gui_scale(width, height);
+    let slot_size = 44.0 * s;
+    let gap = 4.0 * s;
+    let total_w = HOTBAR_SLOTS as f32 * slot_size + (HOTBAR_SLOTS - 1) as f32 * gap;
+    let start_x = (width - total_w) * 0.5;
+    let start_y = height - slot_size - 14.0 * s;
+
+    std::array::from_fn(|i| {
+        Rect::new(start_x + i as f32 * (slot_size + gap), start_y, slot_size, slot_size)
+    })
+}
+
+pub fn inventory_grid_rects(width: f32, height: f32) -> ([Rect; INVENTORY_SLOTS], Rect) {
+    let s = compute_gui_scale(width, height);
+    let slot_size = 44.0 * s;
+    let gap = 4.0 * s;
+    let hotbar_gap = 12.0 * s;
+    
+    let grid_w = INVENTORY_COLS as f32 * slot_size + (INVENTORY_COLS - 1) as f32 * gap;
+    let row_h = INVENTORY_ROWS as f32 * slot_size + (INVENTORY_ROWS - 1) as f32 * gap + hotbar_gap;
+
+    let pad_x = 18.0 * s;
+    let pad_top = 36.0 * s;
+    let pad_bottom = 18.0 * s;
+
+    let panel_w = grid_w + pad_x * 2.0;
+    let panel_h = row_h + pad_top + pad_bottom;
+    let panel_x = (width - panel_w) * 0.5;
+    let panel_y = (height - panel_h) * 0.5;
+
+    let origin_x = panel_x + pad_x;
+    let origin_y = panel_y + pad_top;
+
+    let rects = std::array::from_fn(|idx| {
+        let row = idx / INVENTORY_COLS;
+        let col = idx % INVENTORY_COLS;
+        let extra_y = if row == INVENTORY_ROWS - 1 { hotbar_gap } else { 0.0 };
+        Rect::new(
+            origin_x + col as f32 * (slot_size + gap),
+            origin_y + row as f32 * (slot_size + gap) + extra_y,
+            slot_size,
+            slot_size,
+        )
+    });
+
+    (rects, Rect::new(panel_x, panel_y, panel_w, panel_h))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -215,6 +272,15 @@ impl GuiState {
         };
         state.rebuild(current_fov, &Keybinds::default());
         state
+    }
+
+    pub fn step_back_one_layer(&mut self, current_fov: f32, keybinds: &Keybinds) -> bool {
+        if self.screen == MenuScreen::Keybinds {
+            self.open_pause_menu(current_fov, keybinds);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn open_pause_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
@@ -503,7 +569,7 @@ impl GuiState {
             }));
 
             if modified {
-                children.push(GuiElement::Button(GuiButton {
+                row_elements.push(GuiElement::Button(GuiButton {
                     rect: reset_rect,
                     label: "RESET".to_string(),
                     text_color: [0.98, 0.98, 1.0, 1.0],
