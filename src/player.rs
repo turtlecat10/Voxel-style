@@ -231,7 +231,7 @@ impl Player {
             let min_y = self.position.y.floor() as i32;
             let max_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
             let min_z = (self.position.z - self.half_d()).floor() as i32;
-            let max_z = (self.position.z + self.half_w() - 1e-4).floor() as i32;
+            let max_z = (self.position.z + self.half_d() - 1e-4).floor() as i32;
             let start_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
             let end_x = (next.x + self.half_w() - 1e-4).floor() as i32;
             'hit_pos_x: for bx in start_x ..= end_x {
@@ -279,7 +279,7 @@ impl Player {
             let max_x = (self.position.x + self.half_w() - 1e-4).floor() as i32;
             let min_y = self.position.y.floor() as i32;
             let max_y = (self.position.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
-            let start_z = (self.position.y + self.half_d() - 1e-4).floor() as i32;
+            let start_z = (self.position.z + self.half_d() - 1e-4).floor() as i32;
             let end_z = (next.z + self.half_d() - 1e-4).floor() as i32;
             'hit_pos_z: for bz in start_z..=end_z {
                 for x in min_x..=max_x {

@@ -1,12 +1,27 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::collections::HashMap;
+use crate::Inventory;
+use crate::player::PLAYER_HEIGHT;
 
 pub const BLOCK_TEX_SIZE: usize = 16;
 
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNK_SIZE_PADDED: usize = 18;
 pub const RENDER_RADIUS: i32 = 10;
+pub const ITEM_ENTITY_SIZE: f32 = 0.25;
+pub const ITEM_PICKUP_RADIUS: f32 = 1.0;
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ItemEntity {
+    pub id: u64,
+    pub kind: BlockKind,
+    pub count: u16,
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub bob_phase: f32,
+    pub pickup_delay: f32,
+}
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -156,6 +171,7 @@ pub struct Chunk {
     pub blocks: [[[Block; CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE],
     pub needs_remesh: bool,
     pub dirty_blocks: [[[bool; CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE],
+    pub item_entities: Vec<ItemEntity>,
 }
 
 impl Chunk {
@@ -186,6 +202,7 @@ impl Chunk {
             blocks,
             needs_remesh: true,
             dirty_blocks: [[[true; CHUNK_SIZE]; CHUNK_SIZE]; CHUNK_SIZE],
+            item_entities: Vec::new(),
         }
     }
 
@@ -195,6 +212,13 @@ impl Chunk {
             0.0,
             (self.chunk_z * CHUNK_SIZE as i32) as f32,
         )
+    }
+
+    pub fn mark_local_dirty(&mut self, lx: usize, ly: usize, lz: usize) {
+        if lx < CHUNK_SIZE && ly < CHUNK_SIZE && lz < CHUNK_SIZE {
+            self.dirty_blocks[lx][ly][lz] = true;
+            self.needs_remesh = true;
+        }
     }
 
     pub fn mark_block_and_neighbors_dirty(&mut self, x: i32, y: i32, z: i32) {
@@ -260,6 +284,7 @@ impl Chunk {
 pub struct World {
     pub chunks: HashMap<(i32, i32), Chunk>,
     pub center_chunk: Option<(i32, i32)>,
+    pub next_entity_id: u64,
 }
 
 impl World {
@@ -267,6 +292,7 @@ impl World {
         Self {
             chunks: HashMap::new(),
             center_chunk: None,
+            next_entity_id: 1,
         }
     }
 
@@ -281,11 +307,7 @@ impl World {
 
     pub fn sync_around_pos(&mut self, pos: Vec3, max_generate: Option<usize>,) -> (Vec<(i32, i32)>, Vec<(i32, i32)>, bool) {
         let (pcx, pcz) = Self::world_pos_to_chunk_coords(pos);
-        // if self.center_chunk == Some((pcx, pcz)) && !self.chunks.is_empty() {
-        //     return (Vec::new(), Vec::new());
-        // }
-        // self.center_chunk = Some((pcx, pcz));
-
+        
         let min_x = pcx - RENDER_RADIUS;
         let max_x = pcx + RENDER_RADIUS;
         let min_z = pcz - RENDER_RADIUS;
@@ -325,7 +347,198 @@ impl World {
             generated += 1;
         }
 
+        for &(cx, cz) in &loaded {
+            let adj: [((i32, i32), fn(&mut Chunk)); 4] = [
+                ((cx - 1, cz), |n| {
+                    for y in 0..CHUNK_SIZE {
+                        for z in 0..CHUNK_SIZE {
+                            n.mark_local_dirty(CHUNK_SIZE - 1, y, z)
+                        }
+                    }
+                }),
+                ((cx + 1, cz), |n| {
+                    for y in 0..CHUNK_SIZE {
+                        for z in 0..CHUNK_SIZE {
+                            n.mark_local_dirty(0, y, z);
+                        }
+                    }
+                }),
+                ((cx, cz - 1), |n| {
+                    for x in 0..CHUNK_SIZE {
+                        for y in 0..CHUNK_SIZE {
+                            n.mark_local_dirty(x, y, CHUNK_SIZE - 1);
+                        }
+                    }
+                }),
+                ((cx, cz + 1), |n| {
+                    for x in 0..CHUNK_SIZE {
+                        for y in 0..CHUNK_SIZE {
+                            n.mark_local_dirty(x, y, 0);
+                        }
+                    }
+                }),
+            ];
+            for(n_coord, mark_fn) in adj {
+                if !loaded.contains(&n_coord) && let Some(n_chunk) = self.chunks.get_mut(&n_coord) {
+                    mark_fn(n_chunk);
+                }
+            }
+        }
+
         (loaded, unloaded, has_more)
+    }
+
+    pub fn spawn_item_entity(&mut self, kind: BlockKind, count: u16, world_pos: Vec3) {
+        self.spawn_item_entity_with_velocity(kind, count, world_pos, Vec3::new(0.0, 1.5, 0.0), 0.0);
+    }
+
+    pub fn spawn_thrown_item_entity(&mut self, kind: BlockKind, count: u16, world_pos: Vec3, throw_dir: Vec3) {
+        let dir = throw_dir.normalize_or_zero();
+        let vel = dir * 5.5 + Vec3::new(0.0, 2.2, 0.0);
+        self.spawn_item_entity_with_velocity(kind, count, world_pos, vel, 0.75);
+    }
+
+    fn spawn_item_entity_with_velocity(
+        &mut self,
+        kind: BlockKind,
+        count: u16,
+        world_pos: Vec3,
+        velocity: Vec3,
+        pickup_delay: f32,
+    ) {
+        if kind == BlockKind::Air || count == 0 {
+            return;
+        }
+        let coord = Self::world_pos_to_chunk_coords(world_pos);
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+
+        if let Some(chunk) = self.chunks.get_mut(&coord) {
+            chunk.item_entities.push(ItemEntity {
+                id,
+                kind,
+                count,
+                position: world_pos,
+                velocity,
+                bob_phase: (id as f32) * 0.7,
+                pickup_delay, 
+            });
+        }
+    }
+
+    // pub fn spawn_item_entity(&mut self, kind: BlockKind, count: u16, world_pos: Vec3) {
+    //     if kind == BlockKind::Air || count == 0 {
+    //         return;
+    //     }
+    //     let coord = Self::world_pos_to_chunk_coords(world_pos);
+    //     let id = self.next_entity_id;
+    //     self.next_entity_id += 1;
+
+    //     if let Some(chunk) = self.chunks.get_mut(&coord) {
+    //         chunk.item_entities.push(ItemEntity {
+    //             id,
+    //             kind,
+    //             count,
+    //             position: world_pos,
+    //             velocity: Vec3::new(0.0, 1.5, 0.0),
+    //             bob_phase: (id as f32) * 0.7,
+    //         });
+    //     }
+    // }
+
+    pub fn tick_item_entities(
+        &mut self,
+        player_pos: Vec3,
+        dt: f32,
+        inventory: &mut Inventory,
+    ) {
+        let chunk_coords: Vec<(i32, i32)> = self.chunks.keys().copied().collect();
+        let mut transfers: Vec<((i32, i32), ItemEntity)> = Vec::new();
+        let pickup_target = player_pos + Vec3::new(0.0, PLAYER_HEIGHT * 0.45, 0.0);
+
+        for coord in chunk_coords {
+            let Some(mut entities) = self.chunks.get_mut(&coord).map(|c| std::mem::take(&mut c.item_entities)) else {
+                continue;
+            };
+            let mut remaining = Vec::with_capacity(entities.len());
+
+            for mut ent in entities.drain(..) {
+                ent.pickup_delay = (ent.pickup_delay - dt).max(0.0);
+                ent.bob_phase += dt * 3.0;
+
+                let hover_height = 0.18 + ent.bob_phase.sin() * 0.04;
+                let probe_x = ent.position.x.floor() as i32;
+                let probe_z = ent.position.z.floor() as i32;
+                let below_y = (ent.position.y - hover_height - 0.02).floor() as i32;
+
+                if self.is_solid_at(probe_x, below_y, probe_z) {
+                    let surface_y = (below_y + 1) as f32 + hover_height;
+                    if ent.position.y > surface_y {
+                        ent.velocity.y = (ent.velocity.y - 14.0 * dt).max(-4.0);
+                        ent.position.y = (ent.position.y + ent.velocity.y * dt).max(surface_y);
+                    } else {
+                        ent.position.y = surface_y;
+                        ent.velocity.y = 0.0;
+                    }
+                } else {
+                    ent.velocity.y = (ent.velocity.y - 4.0 * dt).clamp(-1.2, 1.5);
+                    ent.position.y += ent.velocity.y * dt;
+                }
+
+                ent.position.x += ent.velocity.x * dt;
+                ent.position.z += ent.velocity.z * dt;
+                ent.velocity.x *= (1.0 - 6.0 * dt).max(0.0);
+                ent.position.z *= (1.0 - 6.0 * dt).max(0.0);
+
+                let dist_to_body = ent.position.distance(pickup_target);
+                let dist_to_feet = ent.position.distance(player_pos);
+                if dist_to_body.min(dist_to_feet) <= ITEM_PICKUP_RADIUS && ent.pickup_delay < 0.0 {
+                    let leftover = inventory.add_item(ent.kind, ent.count);
+                    if leftover == 0 {
+                        continue;
+                    }
+                    ent.count = leftover;
+                }
+
+                let new_coord = Self::world_pos_to_chunk_coords(ent.position);
+                if new_coord != coord {
+                    transfers.push((new_coord, ent));
+                } else {
+                    remaining.push(ent);
+                }
+            }
+
+            if let Some(chunk) = self.chunks.get_mut(&coord) {
+                chunk.item_entities = remaining;
+            }
+        }
+
+        for (target_coord, ent) in transfers {
+            if let Some(target_chunk) = self.chunks.get_mut(&target_coord) {
+                target_chunk.item_entities.push(ent);
+            } 
+        }
+    }
+
+    pub fn is_segment_occluded(&self, from: Vec3, to: Vec3) -> bool{
+        let delta = to - from;
+        let dist = delta.length();
+        if dist < 1e-4 {
+            return false;
+        }
+        let dir = delta / dist;
+        let steps = (dist / 0.1).ceil().max(1.0) as usize;
+        for i in 1..steps {
+            let t = (i as f32 / steps as f32) * (dist - 0.02);
+            if t <= 0.0 {
+                continue;
+            }
+            let p = from + dir * t;
+            if self.is_solid_at(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn world_to_chunk_and_local(wx: i32, wy: i32, wz: i32) -> Option<((i32, i32), usize, usize, usize)> {

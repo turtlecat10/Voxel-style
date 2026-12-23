@@ -100,6 +100,24 @@ impl Inventory {
         count
     }
 
+    pub fn take_cursor_stack(&mut self) -> Option<ItemStack> {
+        self.cursor_stack.take()
+    }
+
+    pub fn take_one_from_cursor(&mut self) -> Option<ItemStack> {
+        let held = self.cursor_stack.as_mut()?;
+        if held.kind == BlockKind::Air || held.count == 0 {
+            self.cursor_stack = None;
+            return None;
+        }
+        let kind = held.kind;
+        held.count -= 1;
+        if held.count == 0 {
+            self.cursor_stack = None;
+        }
+        Some(ItemStack::new(kind, 1))
+    }
+
     pub fn click_slot(&mut self, slot_idx: usize) {
         if slot_idx >= INVENTORY_SLOTS {
             return;

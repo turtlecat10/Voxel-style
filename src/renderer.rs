@@ -6,7 +6,7 @@ use winit::window::Window;
 use crate::camera::Camera;
 use crate::gui::{compute_gui_scale, GuiElement, GuiLabel, GuiTextField, Rect, hotbar_slot_rects, inventory_grid_rects, ScreenMode};
 use crate::inventory::{Inventory, ItemStack, HOTBAR_SLOTS, HOTBAR_START_INDEX, INVENTORY_SLOTS};
-use crate::voxel::{VoxelVertex, World, BlockKind, BLOCK_TEX_SIZE};
+use crate::voxel::{VoxelVertex, World, BlockKind, BLOCK_TEX_SIZE, ITEM_ENTITY_SIZE};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod,  bytemuck::Zeroable)]
@@ -671,25 +671,44 @@ impl Renderer {
     }
 
     fn push_textured_face(
-        origin: glam::Vec2,
-        u_axis: glam::Vec2,
-        v_axis: glam::Vec2,
+        quad3d: [glam::Vec3; 4],
         texels: &[[[f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE],
         shade: f32,
+        camera: &Camera,
+        world: &World,
+        project: &impl Fn(glam::Vec3) -> Option<glam::Vec2>,
         out: &mut Vec<GuiQuadInstance>,
     ) {
         let n = BLOCK_TEX_SIZE as f32;
+        let u_vec = quad3d[1] - quad3d[0];
+        let v_vec = quad3d[3] - quad3d[0];
         for ty in 0..BLOCK_TEX_SIZE {
             let v0 = ty as f32 / n;
             let v1 = (ty + 1) as f32 / n;
+            let vm = (v0 + v1) * 0.5;
             for tx in 0..BLOCK_TEX_SIZE {
                 let u0 = tx as f32 / n;
                 let u1 = (tx + 1) as f32 / n;
+                let um = (u0 + u1) * 0.5;
 
-                let p0 = origin + u_axis * u0 + v_axis * v0;
-                let p1 = origin + u_axis * u1 + v_axis * v0;
-                let p2 = origin + u_axis * u1 + v_axis * v1;
-                let p3 = origin + u_axis * u0 + v_axis * v1;
+                let center3d = quad3d[0] + u_vec * um + v_vec * vm;
+                if world.is_segment_occluded(camera.position, center3d) {
+                    continue;
+                }
+
+                let w00 = quad3d[0] + u_vec * u0 + v_vec * v0;
+                let w10 = quad3d[0] + u_vec * u1 + v_vec * v0;
+                let w11 = quad3d[0] + u_vec * u1 + v_vec * v1;
+                let w01 = quad3d[0] + u_vec * u0 + v_vec * v1;
+
+                let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                    project(w00),
+                    project(w10),
+                    project(w11),
+                    project(w01),
+                ) else {
+                    continue;
+                };
 
                 let base = texels[ty][tx];
                 let shaded = [
@@ -698,6 +717,64 @@ impl Renderer {
                     (base[2] * shade).clamp(0.0, 1.0),
                     base[3],
                 ];
+
+                Self::push_convex_quad(p0, p1, p2, p3, shaded, out);
+            }
+        }
+    }
+
+    fn push_textured_face_2d(
+        origin: glam::Vec2,
+        u_axis: glam::Vec2,
+        v_axis: glam::Vec2,
+        texels: &[[[f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE],
+        shade: f32,
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let n = BLOCK_TEX_SIZE as f32;
+        // let u_vec = quad3d[1] - quad3d[0];
+        // let v_vec = quad3d[3] - quad3d[0];
+        for ty in 0..BLOCK_TEX_SIZE {
+            let v0 = ty as f32 / n;
+            let v1 = (ty + 1) as f32 / n;
+            // let vm = (v0 + v1) * 0.5;
+            for tx in 0..BLOCK_TEX_SIZE {
+                let u0 = tx as f32 / n;
+                let u1 = (tx + 1) as f32 / n;
+
+                let p0 = origin + u_axis * u0 + v_axis * v0;
+                let p1 = origin + u_axis * u1 + v_axis * v0;
+                let p2 = origin + u_axis * u1 + v_axis * v1;
+                let p3 = origin + u_axis * u0 + v_axis * v1;
+                // let um = (u0 + u1) * 0.5;
+
+                // let center3d = quad3d[0] + u_vec * um + v_vec * vm;
+                // if world.is_segment_occluded(camera.position, center3d) {
+                //     continue;
+                // }
+
+                // let w00 = quad3d[0] + u_vec * u0 + v_vec * v0;
+                // let w10 = quad3d[0] + u_vec * u1 + v_vec * v0;
+                // let w11 = quad3d[0] + u_vec * u1 + v_vec * v1;
+                // let w01 = quad3d[0] + u_vec * u0 + v_vec * v1;
+
+                // let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                //     project(w00),
+                //     project(w10),
+                //     project(w11),
+                //     project(w01),
+                // ) else {
+                //     continue;
+                // };
+
+                let base = texels[ty][tx];
+                let shaded = [
+                    (base[0] * shade).clamp(0.0, 1.0),
+                    (base[1] * shade).clamp(0.0, 1.0),
+                    (base[2] * shade).clamp(0.0, 1.0),
+                    base[3],
+                ];
+
                 Self::push_convex_quad(p0, p1, p2, p3, shaded, out);
             }
         }
@@ -728,9 +805,9 @@ impl Renderer {
         let front_bot = glam::Vec2::new(front_c.x, front_c.y + edge_h);
         let left_bot = glam::Vec2::new(left_c.x, left_c.y + edge_h);
 
-        Self::push_textured_face(top_c, right_c - top_c, left_c - top_c, &top_tex, 1.0, out);
-        Self::push_textured_face(left_c, front_c - left_c, left_bot - left_c, &side_tex , 0.84, out);
-        Self::push_textured_face(front_c, right_c - front_c, front_bot - front_c, &side_tex, 0.68, out);
+        Self::push_textured_face_2d(top_c, right_c - top_c, left_c - top_c, &top_tex, 1.0, out);
+        Self::push_textured_face_2d(left_c, front_c - left_c, left_bot - left_c, &side_tex , 0.84, out);
+        Self::push_textured_face_2d(front_c, right_c - front_c, front_bot - front_c, &side_tex, 0.68, out);
 
         let outline_col = [0.06, 0.07, 0.09, 0.92];
         let lw = (1.15 * s).max(1.0);
@@ -1136,14 +1213,99 @@ impl Renderer {
                 let t1 = (step + 1) as f32 / sub_steps as f32;
                 let pt0 = p0_3d.lerp(p1_3d, t0);
                 let pt1 = p0_3d.lerp(p1_3d, t1);
+                let mid = pt0.lerp(pt1, 0.5);
 
-                if Self::first_occluding_hit(camera.position, pt0, target_block, world).is_some() || Self::first_occluding_hit(camera.position, pt1, target_block, world).is_some() {
+                if Self::first_occluding_hit(camera.position, pt0, target_block, world).is_some() 
+                    || Self::first_occluding_hit(camera.position, mid, target_block, world).is_some()
+                    || Self::first_occluding_hit(camera.position, pt1, target_block, world).is_some() 
+                {
                     continue;
                 }
 
                 if let (Some(s0), Some(s1)) = (project(pt0), project(pt1)) {
                     Self::push_oriented_segment(s0, s1, outer_thickness, outer_color, out);
                     Self::push_oriented_segment(s0, s1, inner_thickness, inner_color, out);
+                }
+            }
+        }
+    }
+
+    fn push_item_entities_quads(
+        &self,
+        camera: &Camera,
+        world: &World,
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        let vp = camera.build_view_projection_matrix();
+        let w = self.config.width as f32;
+        let h = self.config.height as f32;
+        let s = compute_gui_scale(w, h);
+        let half = ITEM_ENTITY_SIZE * 0.5;
+
+        let project = |p: glam::Vec3| -> Option<glam::Vec2> {
+            let clip = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
+            if clip.w > 0.01 {
+                let ndc = clip.truncate() / clip.w;
+                Some(glam::Vec2::new(
+                    (ndc.x * 0.5 + 0.5) * w,
+                    (1.0 - (ndc.y * 0.5 + 0.5)) * h,
+                ))
+            } else {
+                None
+            }
+        };
+
+        for chunk in world.chunks.values() {
+            for ent in &chunk.item_entities {
+                let (Some(top_tex), Some(side_tex)) = (
+                    ent.kind.generate_face_pixels(true),
+                    ent.kind.generate_face_pixels(false),
+                ) else {
+                    continue;
+                };
+
+                let c = ent.position;
+                let p000 = glam::Vec3::new(c.x - half, c.y - half, c.z - half);
+                let p100 = glam::Vec3::new(c.x + half, c.y - half, c.z - half);
+                let p110 = glam::Vec3::new(c.x + half, c.y + half, c.z - half);
+                let p010 = glam::Vec3::new(c.x - half, c.y + half, c.z - half);
+                let p001 = glam::Vec3::new(c.x - half, c.y - half, c.z + half);
+                let p101 = glam::Vec3::new(c.x + half, c.y - half, c.z + half);
+                let p111 = glam::Vec3::new(c.x + half, c.y + half, c.z + half);
+                let p011 = glam::Vec3::new(c.x - half, c.y + half, c.z + half);
+
+                let faces: [([glam::Vec3; 4], glam::Vec3, &[[[f32; 4]; 16]; 16], f32); 6] = [
+                    ([p011, p111, p110, p010], glam::Vec3::Y, &top_tex, 1.0),
+                    ([p000, p100, p101, p001], -glam::Vec3::Y, &side_tex, 0.55),
+                    ([p101, p100, p110, p111], glam::Vec3::X, &side_tex, 0.72),
+                    ([p000, p001, p011, p010], -glam::Vec3::X, &side_tex, 0.78),
+                    ([p001, p101, p111, p011], glam::Vec3::Z, &side_tex, 0.86),
+                    ([p100, p000, p010, p110], -glam::Vec3::Z, &side_tex, 0.65),
+                ];
+
+                for (quad3d, normal, tex, shade) in faces {
+                    let face_center = (quad3d[0] + quad3d[1] + quad3d[2] + quad3d[3]) * 0.25;
+                    if (camera.position - face_center).dot(normal) <= 0.0 {
+                        continue;
+                    }
+                    Self::push_textured_face(quad3d, tex, shade, camera, world, &project, out);
+                    let lw = (1.0 * s).max(0.75);
+                    for (a3, b3) in [
+                        (quad3d[0], quad3d[1]),
+                        (quad3d[1], quad3d[2]),
+                        (quad3d[2], quad3d[3]),
+                        (quad3d[3], quad3d[0]),
+                    ] {
+                        let occluded = world.is_segment_occluded(camera.position, a3)
+                            || world.is_segment_occluded(camera.position, b3)
+                            || world.is_segment_occluded(camera.position, a3.lerp(b3, 0.5));
+                        if occluded {
+                            continue;
+                        }
+                        if let (Some(a), Some(b)) = (project(a3), project(b3)) {
+                            Self::push_oriented_segment(a, b, lw, [0.06, 0.07, 0.09, 0.85], out);
+                        }
+                    }
                 }
             }
         }
@@ -1168,6 +1330,7 @@ impl Renderer {
         let mut gui_instances = Vec::new();
         match screen_mode {
             ScreenMode::Playing => {
+                self.push_item_entities_quads(camera, world, &mut gui_instances);
                 self.push_crosshair_quads(&mut gui_instances);
                 if let Some(tb) = target_block {
                     self.push_target_block_highlight_quads(camera, world, tb, &mut gui_instances);
@@ -1175,6 +1338,7 @@ impl Renderer {
                 self.push_hotbar_quads(inventory, &mut gui_instances);
             }
             ScreenMode::Inventory => {
+                self.push_item_entities_quads(camera, world, &mut gui_instances);
                 self.push_inventory_quads(inventory, cursor_pos, &mut gui_instances);
                 self.push_hotbar_quads(inventory, &mut gui_instances);
             }

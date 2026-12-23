@@ -21,7 +21,7 @@ use camera::Camera;
 use gui::{inventory_grid_rects, GuiAction, GuiState, ScreenMode};
 use inventory::Inventory;
 use keybinds::Keybinds;
-use mesher::ChunkMeshCache;
+use mesher::{ChunkMeshCache, ChunkNeighbors};
 use player::{Player, TICK_DT};
 use renderer::Renderer;
 use voxel::{Block, World, BlockKind};
@@ -176,12 +176,19 @@ impl App {
             }
         }
 
+        let world_ptr = &self.world as *const World;
         for coord in loaded {
             self.mesh_caches.insert(coord, ChunkMeshCache::new());
+            let neighbors = ChunkNeighbors {
+                pos_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 + 1, coord.1)),
+                neg_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 - 1, coord.1)),
+                pos_z: unsafe { &*world_ptr }.chunks.get(&(coord.0, coord.1 + 1)),
+                neg_z: unsafe { &*world_ptr }.chunks.get(&(coord.0, coord.1 - 1)),
+            };
             if let Some(chunk) = self.world.chunks.get_mut(&coord) {
                 let origin = chunk.world_origin();
                 let cache = self.mesh_caches.get_mut(&coord).unwrap();
-                let (vertices, indices) = cache.update_and_build(chunk);
+                let (vertices, indices) = cache.update_and_build(chunk, neighbors);
                 chunk.clear_dirty_tracking();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.insert_or_update_chunk_mesh(
@@ -196,11 +203,19 @@ impl App {
     }
 
     fn refresh_chunk_mesh_if_dirty(&mut self) {
-        for (&coord, chunk) in self.world.chunks.iter_mut() {
-            if chunk.needs_remesh {
+        let dirty_coords: Vec<(i32, i32)> = self.world.chunks.iter().filter_map(|(&coord, chunk)| chunk.needs_remesh.then_some(coord)).collect();
+        let world_ptr = &self.world as *const World;
+        for coord in dirty_coords {
+            let neighbors = ChunkNeighbors {
+                pos_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 + 1, coord.1)),
+                neg_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 - 1, coord.1)),
+                pos_z: unsafe { &*world_ptr }.chunks.get(&(coord.0, coord.1 + 1)),
+                neg_z: unsafe { &*world_ptr }.chunks.get(&(coord.0, coord.1 - 1)),
+            };
+            if let Some(chunk) = self.world.chunks.get_mut(&coord) {
                 let origin = chunk.world_origin();
                 let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
-                let (vertices, indices) = cache.update_and_build(chunk);
+                let (vertices, indices) = cache.update_and_build(chunk, neighbors);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.insert_or_update_chunk_mesh(
                         coord,
@@ -227,6 +242,7 @@ impl App {
         let mut ran_tick = false;
         while self.tick_accumulator >= TICK_DT {
             self.keybinds.execute_tick(&self.pressed_keys, &mut self.player, &self.world, TICK_DT);
+            self.world.tick_item_entities(self.player.position, TICK_DT, &mut self.inventory);
             self.tick_accumulator -= TICK_DT;
             ran_tick = true;
         }
@@ -241,6 +257,25 @@ impl App {
             self.sync_chunks_around_player(Some(MAX_NEW_CHUNKS_PER_FRAME));
         }
     }
+
+    fn drop_held_item(&mut self, count: u16) {
+        if count == 0 {
+            return;
+        }
+        let forward = self.player.look_dir();
+        let drop_pos = self.player.position + glam::Vec3::new(0.0, 1.2, 0.0) + forward * 0.65;
+        if count == u16::MAX {
+            if let Some(stack) = self.inventory.take_cursor_stack() {
+                self.world.spawn_item_entity(stack.kind, stack.count, drop_pos);
+            }
+        } else {
+            for _ in 0..count {
+                if let Some(one) = self.inventory.take_one_from_cursor() {
+                    self.world.spawn_item_entity(one.kind, one.count, drop_pos);
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -251,13 +286,23 @@ impl ApplicationHandler for App {
             let size = window.inner_size();
             self.camera.aspect = size.width.max(1) as f32 / size.height.max(1) as f32;
 
-            let mut chunks_data = Vec::with_capacity(self.world.chunks.len());
-            for (&coord, chunk) in self.world.chunks.iter_mut() {
-                let origin = chunk.world_origin();
-                let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
-                let (vertices, indices) = cache.update_and_build(chunk);
-                chunk.clear_dirty_tracking();
-                chunks_data.push((coord, [origin.x, origin.y, origin.z], vertices, indices));
+            let coords: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
+            let world_ptr = &self.world as *const World;
+            let mut chunks_data = Vec::with_capacity(coords.len());
+            for coord in coords {
+                let neighbors = ChunkNeighbors {
+                    pos_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 + 1, coord.1)),
+                    neg_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 - 1, coord.1)),
+                    pos_z: unsafe { &*world_ptr }.chunks.get(&(coord.0, coord.1 + 1)),
+                    neg_z: unsafe { &*world_ptr }.chunks.get(&(coord.0, coord.1 - 1)),
+                };
+                if let Some(chunk) = self.world.chunks.get_mut(&coord)  {
+                    let origin = chunk.world_origin();
+                    let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
+                    let (vertices, indices) = cache.update_and_build(chunk, neighbors);
+                    chunk.clear_dirty_tracking();
+                    chunks_data.push((coord, [origin.x, origin.y, origin.z], vertices, indices));
+                }
             }
             let renderer = pollster::block_on(Renderer::new(
                 window.clone(),
@@ -358,10 +403,12 @@ impl ApplicationHandler for App {
                                     let size = window.inner_size();
                                     let w = size.width.max(1) as f32;
                                     let h = size.height.max(1) as f32;
-                                    let (rects, _) = inventory_grid_rects(w, h);
+                                    let (rects, panel) = inventory_grid_rects(w, h);
                                     let pos = self.gui.cursor_pos;
                                     if let Some(idx) = rects.iter().position(|r| r.contains(pos[0], pos[1])) {
                                         self.inventory.click_slot(idx);
+                                    } else if !panel.contains(pos[0], pos[1]) {
+                                        self.drop_held_item(u16::MAX);
                                     }
                                 }
                             }
@@ -370,7 +417,8 @@ impl ApplicationHandler for App {
                                     let broken_kind = self.world.get_block(bx, by, bz).map(|b| b.kind).unwrap_or(BlockKind::Air);
                                     self.world.set_block(bx, by, bz, Block::air());
                                     if broken_kind != BlockKind::Air {
-                                        self.inventory.add_item(broken_kind, 1);
+                                        let drop_pos = glam::Vec3::new(bx as f32 + 0.5, by as f32 + 0.25, bz as f32 + 0.5);
+                                        self.world.spawn_item_entity(broken_kind, 1, drop_pos);
                                     }
                                     self.refresh_chunk_mesh_if_dirty();
                                 }
@@ -382,8 +430,23 @@ impl ApplicationHandler for App {
                             self.gui.on_mouse_release();
                         }
                     }
+                }    
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                if self.screen_mode == ScreenMode::Inventory && let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    let w = size.width.max(1) as f32;
+                    let h = size.height.max(1) as f32;
+                    let (_, panel) = inventory_grid_rects(w, h);
+                    let pos = self.gui.cursor_pos;
+                    if !panel.contains(pos[0], pos[1]) {
+                        self.drop_held_item(1);
+                    }
                 }
-                
             }
             WindowEvent::KeyboardInput {
                 event: 
