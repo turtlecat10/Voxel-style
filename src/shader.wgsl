@@ -60,3 +60,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tex_color = textureSample(tex_array, tex_sampler, in.uv, i32(in.tex_id));
     return vec4<f32>(tex_color.rgb * in.light, tex_color.a);
 }
+
+@fragment
+fn fs_cutout(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex_color = textureSample(tex_array, tex_sampler, in.uv, i32(in.tex_id));
+    if (tex_color.a < 0.5) {
+        discard;
+    }
+    return vec4<f32>(tex_color.rgb * in.light, 1.0);
+}
+
+@fragment
+fn fs_translucent(in: VertexOutput) -> @location(0) vec4<f32> {
+    let tex_color = textureSample(tex_array, tex_sampler, in.uv, i32(in.tex_id));
+    return vec4<f32>(tex_color.rgb * in.light, tex_color.a);
+}

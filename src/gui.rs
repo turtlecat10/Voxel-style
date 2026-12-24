@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use crate::camera::Camera;
 use crate::keybinds::{keycode_display_name, KeybindAction, Keybinds};
 use crate::inventory::{HOTBAR_SLOTS, INVENTORY_COLS, INVENTORY_ROWS, INVENTORY_SLOTS};
 
@@ -20,6 +21,12 @@ pub enum ScreenMode {
     Playing,
     Inventory,
     Paused,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GuiScreen {
+    Pause,
+    Keybinds,
 }
 
 pub fn hotbar_slot_rects(width: f32, height: f32) -> [Rect; HOTBAR_SLOTS] {
@@ -101,17 +108,30 @@ impl Rect {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum GuiAction {
-    Resume,
-    SetFov(f32),
-    OpenKeybinds,
-    OpenPauseMenu,
-    StartRebind(KeybindAction),
-    ResetKeybind(KeybindAction),
+pub struct GuiContext<'a> {
+    pub screen_mode: &'a mut ScreenMode,
+    pub camera: &'a mut Camera,
+    pub keybinds: &'a mut Keybinds,
+    pub open_guis: &'a mut Vec<GuiScreen>,
+    pub listening_action: &'a mut Option<KeybindAction>,
+    pub target_rebind_action: Option<KeybindAction>,
+    pub needs_renderer_camera_update: bool,
+    pub needs_rebuild:bool, 
 }
 
-#[derive(Clone, Debug)]
+pub type GuiUpdateFn = fn(&mut GuiContext<'_>);
+
+// #[derive(Copy, Clone, Debug, PartialEq)]
+//  pub enum GuiAction {
+//     Resume,
+//     SetFov(f32),
+//     OpenKeybinds,
+//     OpenPauseMenu,
+//     StartRebind(KeybindAction),
+//     ResetKeybind(KeybindAction),
+// }
+
+#[derive(Clone)]
 pub struct GuiButton {
     pub rect: Rect,
     pub label: String,
@@ -119,7 +139,97 @@ pub struct GuiButton {
     pub color: [f32; 4],
     pub hover_color: [f32; 4],
     pub text_scale: f32,
-    pub action: GuiAction,
+    pub update: GuiUpdateFn,
+    pub rebind_action: Option<KeybindAction>,
+}
+
+impl std::fmt::Debug for GuiButton {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuiButton")
+            .field("rect", &self.rect)
+            .field("label", &self.label)
+            .field("rebind_action", &self.rebind_action)
+            .finish()
+    }
+}
+
+impl GuiButton {
+    pub fn new(rect: Rect, label: impl Into<String>, text_scale: f32, update: GuiUpdateFn) -> Self {
+        Self {
+            rect,
+            label: label.into(),
+            text_color: [0.96, 0.96, 0.98, 1.0],
+            color: [0.26, 0.26, 0.30, 1.0],
+            hover_color: [0.38, 0.38, 0.44, 1.0],
+            text_scale,
+            update,
+            rebind_action: None,
+        }
+    }
+}
+
+#[macro_export]
+macro_rules! button {
+    ($rect:expr, label => $label:expr, update => $update:expr $(, scale => $scale:expr, color => $color:expr, hover => $hover:expr)? ) => {{
+        let mut btn = $crate::gui::GuiButton::new($rect, $label, 2.0, $update);
+        $(
+            btn.text_scale = $scale;
+            btn.color = $color;
+            btn.hover_color = $hover;
+        )?
+        btn
+    }};
+}
+
+pub fn resume_game(ctx: &mut GuiContext<'_>) {
+    ctx.open_guis.clear();
+    *ctx.listening_action = None;
+    *ctx.screen_mode = ScreenMode::Playing;
+    ctx.needs_rebuild = false;
+}
+
+pub fn push_gui(screen: GuiScreen, ctx: &mut GuiContext<'_>) {
+    *ctx.listening_action = None;
+    if ctx.open_guis.last().copied() != Some(screen) {
+        ctx.open_guis.push(screen);
+    }
+    ctx.needs_rebuild = true;
+}
+
+pub fn open_keybinds_gui(ctx: &mut GuiContext<'_>) {
+    push_gui(GuiScreen::Keybinds, ctx);
+}
+
+pub fn go_back_gui(ctx: &mut GuiContext<'_>) {
+    *ctx.listening_action = None;
+    if ctx.open_guis.len() > 1 {
+        ctx.open_guis.pop();
+        ctx.needs_rebuild = true;
+    } else {
+        resume_game(ctx);
+    }
+}
+
+pub fn start_rebind_button(ctx: &mut GuiContext<'_>) {
+    if let Some(action) = ctx.target_rebind_action {
+        *ctx.listening_action = Some(action);
+        ctx.needs_rebuild = true;
+    }
+}
+
+pub fn reset_keybind_button(ctx: &mut GuiContext<'_>) {
+    if let Some(action) = ctx.target_rebind_action {
+        ctx.keybinds.reset_key(action);
+        if *ctx.listening_action == Some(action) {
+            *ctx.listening_action = None;
+        }
+        ctx.needs_rebuild = true;
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum GuiAction {
+    SetFov(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -239,22 +349,17 @@ pub enum GuiElement {
     Label(GuiLabel),
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum MenuScreen {
-    Pause,
-    Keybinds,
-}
-
 #[derive(Copy, Clone, Debug)]
 struct KeybindNameHitbox {
     action: KeybindAction,
     rect: Rect,
 }
 
+
 pub struct GuiState {
     pub root: GuiElement,
     pub cursor_pos: [f32; 2],
-    screen: MenuScreen,
+    pub open_guis: Vec<GuiScreen>,
     listening_action: Option<KeybindAction>,
     screen_size: [f32; 2],
     keybind_name_hitboxes: Vec<KeybindNameHitbox>,
@@ -273,7 +378,7 @@ impl GuiState {
                 children: Vec::new(),
             },
             cursor_pos: [width * 0.5, height * 0.5],
-            screen: MenuScreen::Pause,
+            open_guis: vec![GuiScreen::Pause],
             listening_action: None,
             screen_size: [width, height],
             keybind_name_hitboxes: Vec::new(),
@@ -286,17 +391,38 @@ impl GuiState {
         state
     }
 
-    pub fn step_back_one_layer(&mut self, current_fov: f32, keybinds: &Keybinds) -> bool {
-        if self.screen == MenuScreen::Keybinds {
-            self.open_pause_menu(current_fov, keybinds);
-            true
-        } else {
-            false
+    pub fn current_screen(&self) -> GuiScreen {
+        self.open_guis.last().copied().unwrap_or(GuiScreen::Pause)
+    }
+
+    pub fn step_back_one_layer(
+        &mut self, 
+        screen_mode: &mut ScreenMode,
+        camera: &mut Camera, 
+        keybinds: &mut Keybinds,
+    ) -> bool {
+        let mut ctx = GuiContext {
+            screen_mode,
+            camera,
+            keybinds,
+            open_guis: &mut self.open_guis,
+            listening_action: &mut self.listening_action,
+            target_rebind_action: None,
+            needs_renderer_camera_update: false,
+            needs_rebuild: false,
+        };
+        go_back_gui(&mut ctx);
+        let needs_rebuild = ctx.needs_rebuild;
+        if needs_rebuild {
+            self.keybinds_scroll_y = 0.0;
+            self.clear_hover();
+            self.rebuild(camera.fov_degrees, keybinds);
         }
+        true
     }
 
     pub fn open_pause_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
-        self.screen = MenuScreen::Pause;
+        self.open_guis = vec![GuiScreen::Pause];
         self.listening_action = None;
         self.keybinds_scroll_y = 0.0;
         self.clear_hover();
@@ -304,14 +430,24 @@ impl GuiState {
     }
 
     pub fn open_keybinds_menu(&mut self, current_fov: f32, keybinds: &Keybinds) {
-        self.screen = MenuScreen::Keybinds;
+        if self.open_guis.is_empty() {
+            self.open_guis.push(GuiScreen::Pause);
+        }
+        if self.open_guis.last().copied() != Some(GuiScreen::Keybinds) {
+            self.open_guis.push(GuiScreen::Keybinds);
+        }
         self.listening_action = None;
         self.keybinds_scroll_y = 0.0;
         self.clear_hover();
         self.rebuild(current_fov, keybinds);
     }
 
-    pub fn set_listening_action(&mut self, action: Option<KeybindAction>, current_fov: f32, keybinds: &Keybinds) {
+    pub fn set_listening_action(
+        &mut self, 
+        action: Option<KeybindAction>, 
+        current_fov: f32, 
+        keybinds: &Keybinds
+    ) {
         self.listening_action = action;
         self.rebuild(current_fov, keybinds);
     }
@@ -354,7 +490,7 @@ impl GuiState {
     }
 
     pub fn on_scroll(&mut self, delta_y: f32, current_fov: f32, keybinds: &Keybinds) {
-        if self.screen != MenuScreen::Keybinds {
+        if self.current_screen() != GuiScreen::Keybinds {
             return;
         }
         let s = self.gui_scale();
@@ -368,7 +504,7 @@ impl GuiState {
     }
 
     fn detect_hovered_name(&self, x: f32, y: f32) -> Option<KeybindAction> {
-        if self.screen != MenuScreen::Keybinds {
+        if self.current_screen() != GuiScreen::Keybinds {
             return None;
         }
         let vp = self.keybinds_list_viewport();
@@ -404,9 +540,9 @@ impl GuiState {
         let height = self.screen_size[1];
         self.keybind_name_hitboxes.clear();
 
-        self.root = match self.screen {
-            MenuScreen::Pause => Self::make_pause_root(width, height, current_fov),
-            MenuScreen::Keybinds => Self::make_keybinds_root(
+        self.root = match self.current_screen() {
+            GuiScreen::Pause => Self::make_pause_root(width, height, current_fov),
+            GuiScreen::Keybinds => Self::make_keybinds_root(
                 width,
                 height,
                 keybinds, 
@@ -465,24 +601,22 @@ impl GuiState {
                             knob_color: [0.95, 0.95, 0.95, 1.0],
                             dragging: false,
                         }),
-                        GuiElement::Button(GuiButton {
-                            rect: Rect::new(btn_x, resume_y, btn_w, btn_h),
-                            label: "RESUME".to_string(),
-                            text_color: [0.96, 0.96, 0.98, 1.0],
-                            color: [0.26, 0.26, 0.30, 1.0],
-                            hover_color: [0.38, 0.38, 0.44, 1.0],
-                            text_scale: 2.0 * s,
-                            action: GuiAction::Resume,
-                        }),
-                        GuiElement::Button(GuiButton {
-                            rect: Rect::new(btn_x, keybinds_y, btn_w, btn_h),
-                            label: "KEYBINDS".to_string(),
-                            text_color: [0.96, 0.96, 0.98, 1.0],
-                            color: [0.24, 0.30, 0.38, 1.0],
-                            hover_color: [0.34, 0.42, 0.52, 1.0],
-                            text_scale: 2.0 * s,
-                            action: GuiAction::OpenKeybinds,
-                        }),
+                        GuiElement::Button(button! (
+                            Rect::new(btn_x, resume_y, btn_w, btn_h),
+                            label => "RESUME",
+                            update => resume_game,
+                            scale => 2.0 * s,
+                            color => [0.26, 0.26, 0.30, 1.0],
+                            hover => [0.38, 0.38, 0.44, 1.0]
+                        )),
+                        GuiElement::Button(button! (
+                            Rect::new(btn_x, keybinds_y, btn_w, btn_h),
+                            label => "KEYBINDS",
+                            update => open_keybinds_gui,
+                            scale => 2.0 * s,
+                            color => [0.24, 0.30, 0.38, 1.0],
+                            hover => [0.34, 0.42, 0.52, 1.0]
+                        )),
                     ],
                 },
             ],
@@ -530,8 +664,6 @@ impl GuiState {
             let is_listening = listening == Some(action);
             let modified = keybinds.is_modified(action);
 
-            // let info_rect = Rect::new(panel_x + 18.0, ry, 340.0, row_h);
-            // let bind_w = 210.0;
             let label_w = (action.label().chars().count() as f32 * 6.0 - 1.0) * (2.0 * s) + 12.0 * s;
             let name_rect = Rect::new(panel_x + 18.0 * s, ry + 6.0 * s, label_w.min(340.0 * s), 28.0 * s);
             let bind_rect = Rect::new(panel_x + 375.0 * s, ry + 4.0 * s, 220.0 * s, row_h - 8.0 * s);
@@ -563,34 +695,36 @@ impl GuiState {
                 keycode_display_name(keybinds.key_for(action))
             };
 
-            row_elements.push(GuiElement::Button(GuiButton {
-                rect: bind_rect,
-                label: bind_text,
-                text_color: [0.98, 0.98, 1.0, 1.0],
-                color: if is_listening {
+            let mut bind_btn = button!(
+                bind_rect,
+                label => bind_text,
+                update => start_rebind_button,
+                scale => 2.0 * s,
+                color => if is_listening {
                     [0.55, 0.36, 0.12, 1.0]
                 } else {
                     [0.25, 0.27, 0.32, 1.0]
                 },
-                hover_color: if is_listening {
+                hover => if is_listening {
                     [0.65, 0.44, 0.16, 1.0]
                 } else {
                     [0.36, 0.39, 0.46, 1.0]
-                },
-                text_scale: 2.0 * s,
-                action: GuiAction::StartRebind(action),
-            }));
+                }
+            );
+            bind_btn.rebind_action = Some(action);
+            row_elements.push(GuiElement::Button(bind_btn));
 
             if modified {
-                row_elements.push(GuiElement::Button(GuiButton {
-                    rect: reset_rect,
-                    label: "RESET".to_string(),
-                    text_color: [0.98, 0.98, 1.0, 1.0],
-                    color: [0.45, 0.22, 0.22, 1.0],
-                    hover_color: [0.60, 0.28, 0.28, 1.0],
-                    text_scale: 2.0 * s,
-                    action: GuiAction::ResetKeybind(action),
-                }));
+                let mut reset_btn = button!(
+                    reset_rect,
+                    label => "RESET",
+                    update => reset_keybind_button,
+                    scale => 2.0 * s,
+                    color => [0.45, 0.22, 0.22, 1.0],
+                    hover => [0.60, 0.28, 0.28, 1.0]
+                );
+                reset_btn.rebind_action = Some(action);
+                row_elements.push(GuiElement::Button(reset_btn));
             }
         }
 
@@ -623,15 +757,14 @@ impl GuiState {
 
         let back_w = 180.0 * s;
         let back_h = 36.0 * s;
-        children.push(GuiElement::Button(GuiButton {
-            rect: Rect::new(panel_x + (panel_w - back_w) * 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
-            label: "BACK".to_string(),
-            text_color: [0.96, 0.96, 0.98, 1.0],
-            color: [0.26, 0.26, 0.30, 1.0],
-            hover_color: [0.38, 0.38, 0.44, 1.0],
-            text_scale: 2.0 * s,
-            action: GuiAction::OpenPauseMenu,
-        }));
+        children.push(GuiElement::Button(button! (
+            Rect::new(panel_x + (panel_w - back_w) * 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
+            label => "BACK",
+            update => go_back_gui,
+            scale => 2.0 * s,
+            color => [0.26, 0.26, 0.30, 1.0],
+            hover => [0.38, 0.38, 0.44, 1.0]
+        )));
 
         GuiElement::Panel {
             rect: Rect::new(0.0, 0.0, width, height),
@@ -644,7 +777,13 @@ impl GuiState {
         }
     }
 
-    pub fn relayout_with_keybinds(&mut self, width: f32, height: f32, current_fov: f32, keybinds: &Keybinds) {
+    pub fn relayout_with_keybinds(
+        &mut self, 
+        width: f32, 
+        height: f32, 
+        current_fov: f32, 
+        keybinds: &Keybinds
+    ) {
         self.screen_size = [width, height];
         self.rebuild(current_fov, keybinds);
     }
@@ -653,7 +792,9 @@ impl GuiState {
         fn find_fov(el: &GuiElement) -> Option<f32> {
             match el {
                 GuiElement::Slider(s) => Some(s.value),
-                GuiElement::Panel { children, .. } | GuiElement::ScrollArea {children, .. } => children.iter().find_map(find_fov),
+                GuiElement::Panel { children, .. } | GuiElement::ScrollArea {children, .. } => {
+                    children.iter().find_map(find_fov)
+                }
                 GuiElement::Button(_) | GuiElement::TextField(_) | GuiElement::Label(_) => None,
             }
         }
@@ -691,16 +832,60 @@ impl GuiState {
         }
     }
 
-    pub fn on_mouse_press(&mut self, x: f32, y: f32) -> Option<GuiAction> {
+    pub fn on_mouse_press(
+        &mut self, 
+        x: f32, 
+        y: f32,
+        screen_mode: &mut ScreenMode,
+        camera: &mut Camera,
+        keybinds: &mut Keybinds,
+    ) -> (Option<GuiAction>, bool) {
         self.cursor_pos = [x, y];
-        Self::handle_press(&mut self.root, x, y)
+        let mut clicked_button: Option<(GuiUpdateFn, Option<KeybindAction>)> = None;
+        let slider_action = Self::handle_press(&mut self.root, x, y, &mut clicked_button);
+
+        let mut needs_renderer_cam = false;
+        if let Some((update_fn, rebind_action)) = clicked_button {
+            let mut ctx = GuiContext {
+                screen_mode,
+                camera,
+                keybinds,
+                open_guis: &mut self.open_guis,
+                listening_action: &mut self.listening_action,
+                target_rebind_action: rebind_action,
+                needs_renderer_camera_update: false,
+                needs_rebuild: false,
+            };
+            update_fn(&mut ctx);
+            needs_renderer_cam = ctx.needs_renderer_camera_update;
+            if ctx.needs_rebuild {
+                self.keybinds_scroll_y = 0.0;
+                self.clear_hover();
+                self.rebuild(camera.fov_degrees, keybinds);
+            }
+        }
+
+        (slider_action, needs_renderer_cam)
     }
 
-    fn handle_press(el: &mut GuiElement, x: f32, y: f32) -> Option<GuiAction> {
+    fn handle_press(
+        el: &mut GuiElement, 
+        x: f32, 
+        y: f32,
+        clicked_button: &mut Option<(GuiUpdateFn, Option<KeybindAction>)>,
+    ) -> Option<GuiAction> {
         match el {
-            GuiElement::Button(btn) if btn.rect.contains(x, y) => Some(btn.action),
+            GuiElement::Button(btn) if btn.rect.contains(x, y) => {
+                *clicked_button = Some((btn.update, btn.rebind_action));
+                None
+            }
             GuiElement::Slider(s) => {
-                let hit_rect = Rect::new(s.track.x - 8.0 * s.scale, s.track.y - 10.0 * s.scale, s.track.w + 16.0 * s.scale, s.track.h + 20.0 * s.scale);
+                let hit_rect = Rect::new(
+                    s.track.x - 8.0 * s.scale, 
+                    s.track.y - 10.0 * s.scale, 
+                    s.track.w + 16.0 * s.scale, 
+                    s.track.h + 20.0 * s.scale
+                );
                 if hit_rect.contains(x, y) {
                     s.dragging = true;
                     let val = s.set_from_cursor_x(x);
@@ -717,8 +902,11 @@ impl GuiState {
                     return None;
                 }
                 for c in children.iter_mut().rev() {
-                    if let Some(act) = Self::handle_press(c, x, y) {
+                    if let Some(act) = Self::handle_press(c, x, y, clicked_button) {
                         return Some(act);
+                    }
+                    if clicked_button.is_some() {
+                        return None;
                     }
                 }
                 None
@@ -726,8 +914,11 @@ impl GuiState {
 
             GuiElement::Panel { children, .. } => {
                 for c in children.iter_mut().rev() {
-                    if let Some(act) = Self::handle_press(c, x, y) {
+                    if let Some(act) = Self::handle_press(c, x, y, clicked_button) {
                         return Some(act);
+                    }
+                    if clicked_button.is_some() {
+                        return None;
                     }
                 }
                 None
@@ -743,7 +934,7 @@ impl GuiState {
     fn handle_release(el: &mut GuiElement) {
         match el {
             GuiElement::Slider(s) => s.dragging = false,
-            GuiElement::Panel { children, .. } => {
+            GuiElement::Panel { children, .. } | GuiElement::ScrollArea { children, .. } => {
                 for c in children {
                     Self::handle_release(c);
                 }
@@ -756,7 +947,9 @@ impl GuiState {
         fn check(el: &GuiElement) -> bool {
             match el {
                 GuiElement::TextField(tf) => tf.focused,
-                GuiElement::Panel { children, .. } => children.iter().any(check),
+                GuiElement::Panel { children, .. } | GuiElement::ScrollArea { children, .. } => {
+                    children.iter().any(check)
+                }
                 _ => false,
             }
         }
@@ -767,7 +960,7 @@ impl GuiState {
         fn push(el: &mut GuiElement, ch: char) {
             match el {
                 GuiElement::TextField(tf) if tf.focused => tf.push_char(ch),
-                GuiElement::Panel { children, .. } => {
+                GuiElement::Panel { children, .. } | GuiElement::ScrollArea{ children, .. } => {
                     for c in children {
                         push(c, ch);
                     }
@@ -782,7 +975,7 @@ impl GuiState {
         fn pop(el: &mut GuiElement) {
             match el {
                 GuiElement::TextField(tf) if tf.focused => tf.pop_char(),
-                GuiElement::Panel { children, .. } => {
+                GuiElement::Panel { children, .. } | GuiElement::ScrollArea { children, .. } => {
                     for c in children {
                         pop(c);
                     }

@@ -1,4 +1,4 @@
-use crate::voxel::{Block, BlockKind, Chunk, VoxelVertex, CHUNK_SIZE, CHUNK_SIZE_PADDED};
+use crate::voxel::{Block, BlockKind, Chunk, RenderPassBucket, VoxelVertex, CHUNK_SIZE, CHUNK_SIZE_PADDED};
 
 #[derive(Clone, Default)]
 struct SliceMesh {
@@ -6,8 +6,33 @@ struct SliceMesh {
     indices: Vec<u32>,
 }
 
+#[derive(Clone, Default)]
+pub struct BucketMesh {
+    pub vertices: Vec<VoxelVertex>,
+    pub indices: Vec<u32>,
+}
+
+#[derive(Clone, Default)]
+pub struct ChunkMeshBuckets {
+    pub opaque: BucketMesh,
+    pub alpha_cutout: BucketMesh,
+    pub translucent: BucketMesh,
+}
+
+impl ChunkMeshBuckets {
+    fn bucket_mut(&mut self, bucket: RenderPassBucket) -> &mut BucketMesh {
+        match bucket {
+            RenderPassBucket::Opaque => &mut self.opaque,
+            RenderPassBucket::AlphaCutout => &mut self.alpha_cutout,
+            RenderPassBucket::Translucent => &mut self.translucent,
+        }
+    }
+}
+
 pub struct ChunkMeshCache {
-    slices: [[SliceMesh; CHUNK_SIZE]; 6],
+    opaque_slices: [[SliceMesh; CHUNK_SIZE]; 6],
+    cutout_slices: [[SliceMesh; CHUNK_SIZE]; 6],
+    translucent_slices: [[SliceMesh; CHUNK_SIZE]; 6],
     initialized: bool,
 }
 
@@ -22,12 +47,14 @@ pub struct ChunkNeighbors<'a> {
 impl ChunkMeshCache {
     pub fn new() -> Self {
         Self {
-            slices: std::array::from_fn(|_| std::array::from_fn(|_| SliceMesh::default())),
+            opaque_slices: std::array::from_fn(|_| std::array::from_fn(|_| SliceMesh::default())),
+            cutout_slices: std::array::from_fn(|_| std::array::from_fn(|_| SliceMesh::default())),
+            translucent_slices: std::array::from_fn(|_| std::array::from_fn(|_| SliceMesh::default())),
             initialized: false,
         }
     }
 
-    pub fn update_and_build(&mut self, chunk: &Chunk, neighbors: ChunkNeighbors<'_>) -> (Vec<VoxelVertex>, Vec<u32>) {
+    pub fn update_and_build(&mut self, chunk: &Chunk, neighbors: ChunkNeighbors<'_>) -> ChunkMeshBuckets {
         let mut axis_cols = [[[0u32; CHUNK_SIZE_PADDED]; CHUNK_SIZE_PADDED]; 3];
 
         for x in 0..CHUNK_SIZE {
@@ -152,8 +179,12 @@ impl ChunkMeshCache {
                     }
                 }
 
-                let mut slice_vertices = Vec::new();
-                let mut slice_indices = Vec::new();
+                let mut opaque_v = Vec::new();
+                let mut opaque_i = Vec::new();
+                let mut cutout_v = Vec::new();
+                let mut cutout_i = Vec::new();
+                let mut trans_v=  Vec::new();
+                let mut trans_i = Vec::new();
 
                 for a in 0..CHUNK_SIZE {
                     let mut b = 0;
@@ -184,11 +215,17 @@ impl ChunkMeshCache {
                                 grid[a + da][b + db] = Block::air();
                             }
                         }
-
+                        
+                        let bucket = block.kind.render_pass_bucket();
                         let tex_id = get_texture_id(block, dir);
+                        let (target_verts, target_idxs) = match bucket {
+                            RenderPassBucket::Opaque => (&mut opaque_v, &mut opaque_i),
+                            RenderPassBucket::AlphaCutout => (&mut cutout_v, &mut cutout_i),
+                            RenderPassBucket::Translucent => (&mut trans_v, &mut trans_i),
+                        };
                         emit_quad(
-                            &mut slice_vertices,
-                            &mut slice_indices,
+                            target_verts,
+                            target_idxs,
                             dir as u32,
                             slice as u32 + if is_positive { 1 } else { 0 },
                             a as u32,
@@ -202,28 +239,40 @@ impl ChunkMeshCache {
                     }
                 }
 
-                self.slices[dir][slice] = SliceMesh {
-                    vertices: slice_vertices,
-                    indices: slice_indices,
+                self.opaque_slices[dir][slice] = SliceMesh {
+                    vertices: opaque_v,
+                    indices: opaque_i,
                 };
+                self.cutout_slices[dir][slice] = SliceMesh {
+                    vertices: cutout_v,
+                    indices: cutout_i,
+                };
+                self.translucent_slices[dir][slice] = SliceMesh {
+                    vertices: trans_v,
+                    indices: trans_i,
+                }
             }
         }
 
         self.initialized = true;
-        
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-        for dir in 0..6 {
-            for slice in 0..CHUNK_SIZE {
-                let sm = &self.slices[dir][slice];
-                let base = vertices.len() as u32;
-                vertices.extend_from_slice(&sm.vertices);
-                for &idx in &sm.indices {
-                    indices.push(base + idx);
+        let mut out = ChunkMeshBuckets::default();
+        for (slice_grid, dst) in [
+            (&self.opaque_slices, &mut out.opaque),
+            (&self.cutout_slices, &mut out.alpha_cutout),
+            (&self.translucent_slices, &mut out.translucent),
+        ] {
+            for dir in 0..6 {
+                for slice in 0..CHUNK_SIZE {
+                    let sm = &slice_grid[dir][slice];
+                    let base = dst.vertices.len() as u32;
+                    dst.vertices.extend_from_slice(&sm.vertices);
+                    for &idx in &sm.indices {
+                        dst.indices.push(base + idx);
+                    }
                 }
             }
         }
-        (vertices, indices)
+        out
     }
 }
 

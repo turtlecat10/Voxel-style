@@ -21,7 +21,7 @@ use camera::Camera;
 use gui::{inventory_grid_rects, GuiAction, GuiState, ScreenMode};
 use inventory::Inventory;
 use keybinds::Keybinds;
-use mesher::{ChunkMeshCache, ChunkNeighbors};
+use mesher::{ChunkMeshBuckets, ChunkMeshCache, ChunkNeighbors};
 use player::{Player, TICK_DT};
 use renderer::Renderer;
 use voxel::{Block, World, BlockKind};
@@ -126,8 +126,10 @@ impl App {
             ScreenMode::Playing => self.set_screen_mode(ScreenMode::Paused),
             ScreenMode::Inventory => self.set_screen_mode(ScreenMode::Playing),
             ScreenMode::Paused => {
-                if !self.gui.step_back_one_layer(self.camera.fov_degrees, &self.keybinds) {
-                    self.set_screen_mode(ScreenMode::Playing);
+                let mut mode = self.screen_mode;
+                self.gui.step_back_one_layer(&mut mode, &mut self.camera, &mut self.keybinds);
+                if mode != self.screen_mode {
+                    self.set_screen_mode(mode);
                 }
             }
         }
@@ -135,28 +137,10 @@ impl App {
 
     fn apply_gui_action(&mut self, action: GuiAction) {
         match action {
-            GuiAction::Resume => self.set_screen_mode(ScreenMode::Playing),
             GuiAction::SetFov(fov) => {
                 self.camera.set_fov_degrees(fov);
                 if let Some(renderer) = &self.renderer {
                     renderer.update_camera(&self.camera);
-                }
-            }
-            GuiAction::OpenKeybinds => {
-                self.gui.open_keybinds_menu(self.camera.fov_degrees, &self.keybinds);
-            }
-            GuiAction::OpenPauseMenu => {
-                self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds);
-            }
-            GuiAction::StartRebind(kb_action) => {
-                self.gui.set_listening_action(Some(kb_action), self.camera.fov_degrees, &self.keybinds);
-            }
-            GuiAction::ResetKeybind(kb_action) => {
-                self.keybinds.reset_key(kb_action);
-                if self.gui.listening_action() == Some(kb_action) {
-                    self.gui.set_listening_action(None, self.camera.fov_degrees, &self.keybinds);
-                } else {
-                    self.gui.rebuild(self.camera.fov_degrees, &self.keybinds);
                 }
             }
         }
@@ -188,14 +172,13 @@ impl App {
             if let Some(chunk) = self.world.chunks.get_mut(&coord) {
                 let origin = chunk.world_origin();
                 let cache = self.mesh_caches.get_mut(&coord).unwrap();
-                let (vertices, indices) = cache.update_and_build(chunk, neighbors);
+                let buckets = cache.update_and_build(chunk, neighbors);
                 chunk.clear_dirty_tracking();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.insert_or_update_chunk_mesh(
                         coord,
                         [origin.x, origin.y, origin.z],
-                        &vertices,
-                        &indices,
+                        &buckets,
                     );
                 }
             }
@@ -215,13 +198,12 @@ impl App {
             if let Some(chunk) = self.world.chunks.get_mut(&coord) {
                 let origin = chunk.world_origin();
                 let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
-                let (vertices, indices) = cache.update_and_build(chunk, neighbors);
+                let buckets = cache.update_and_build(chunk, neighbors);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.insert_or_update_chunk_mesh(
                         coord,
                         [origin.x, origin.y, origin.z],
-                        &vertices,
-                        &indices,
+                        &buckets,
                     );
                 }
                 chunk.clear_dirty_tracking();
@@ -288,7 +270,7 @@ impl ApplicationHandler for App {
 
             let coords: Vec<(i32, i32)> = self.world.chunks.keys().copied().collect();
             let world_ptr = &self.world as *const World;
-            let mut chunks_data = Vec::with_capacity(coords.len());
+            let mut chunks_data: Vec<((i32, i32), [f32; 3], ChunkMeshBuckets)> = Vec::with_capacity(coords.len());
             for coord in coords {
                 let neighbors = ChunkNeighbors {
                     pos_x: unsafe { &*world_ptr }.chunks.get(&(coord.0 + 1, coord.1)),
@@ -299,9 +281,9 @@ impl ApplicationHandler for App {
                 if let Some(chunk) = self.world.chunks.get_mut(&coord)  {
                     let origin = chunk.world_origin();
                     let cache = self.mesh_caches.entry(coord).or_insert_with(ChunkMeshCache::new);
-                    let (vertices, indices) = cache.update_and_build(chunk, neighbors);
+                    let buckets = cache.update_and_build(chunk, neighbors);
                     chunk.clear_dirty_tracking();
-                    chunks_data.push((coord, [origin.x, origin.y, origin.z], vertices, indices));
+                    chunks_data.push((coord, [origin.x, origin.y, origin.z], buckets));
                 }
             }
             let renderer = pollster::block_on(Renderer::new(
@@ -394,8 +376,27 @@ impl ApplicationHandler for App {
                         match self.screen_mode {
                             ScreenMode::Paused => {
                                 let pos = self.gui.cursor_pos;
-                                if let Some(action) = self.gui.on_mouse_press(pos[0], pos[1]) {
-                                    self.apply_gui_action(action);
+                                let mut mode = self.screen_mode;
+                                let (slider_action, needs_cam) = self.gui.on_mouse_press(
+                                    pos[0],
+                                    pos[1],
+                                    &mut mode,
+                                    &mut self.camera,
+                                    &mut self.keybinds,
+                                );
+                                if mode  != self.screen_mode {
+                                    self.set_screen_mode(mode);
+                                }
+                                if needs_cam {
+                                    if let Some(renderer) = &self.renderer {
+                                        renderer.update_camera(&self.camera);
+                                    }
+                                }
+                                if let Some(GuiAction::SetFov(fov)) = slider_action {
+                                    self.camera.set_fov_degrees(fov);
+                                    if let Some(renderer) = &self.renderer {
+                                        renderer.update_camera(&self.camera);
+                                    }
                                 }
                             }
                             ScreenMode::Inventory => {

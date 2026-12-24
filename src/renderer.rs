@@ -3,6 +3,8 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+use crate::mesher::ChunkMeshBuckets;
+
 use crate::camera::Camera;
 use crate::gui::{compute_gui_scale, GuiElement, GuiLabel, GuiTextField, Rect, hotbar_slot_rects, inventory_grid_rects, ScreenMode};
 use crate::inventory::{Inventory, ItemStack, HOTBAR_SLOTS, HOTBAR_START_INDEX, INVENTORY_SLOTS};
@@ -30,11 +32,26 @@ struct ChunkOffsetUniform {
     _pad: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ItemEntityVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    tex_layer: u32,
+    shade: f32,
+}
+
+pub struct GpuDrawBuffer {
+    pub vertex_buffer: Option<wgpu::Buffer>,
+    pub index_buffer: Option<wgpu::Buffer>,
+    pub num_indices: u32,
+}
+
 pub struct ChunkMeshGpu {
     pub offset: [f32; 3],
-    pub vertex_buffer: wgpu::Buffer,
-    pub index_buffer: wgpu::Buffer,
-    pub num_indices: u32,
+    pub opaque: GpuDrawBuffer,
+    pub alpha_cutout: GpuDrawBuffer,
+    pub translucent: GpuDrawBuffer,
     pub offset_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
 }
@@ -44,10 +61,15 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    render_pipeline: wgpu::RenderPipeline,
+    opaque_pipeline: wgpu::RenderPipeline,
+    cutout_pipeline: wgpu::RenderPipeline,
+    translucent_pipeline: wgpu::RenderPipeline,
+    item_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     depth_view: wgpu::TextureView,
     camera_buffer: wgpu::Buffer,
+    camera_bind_group_layout: wgpu::BindGroupLayout,
+    camera_bind_group: wgpu::BindGroup,
     chunk_bind_group_layout: wgpu::BindGroupLayout,
     texture_bind_group: wgpu::BindGroup,
     overlay_buffer: wgpu::Buffer,
@@ -62,7 +84,7 @@ pub struct Renderer {
 impl Renderer {
     pub async fn new(
         window: Arc<Window>,
-        chunks_data: &[((i32, i32), [f32; 3], Vec<VoxelVertex>, Vec<u32>)],
+        chunks_data: &[((i32, i32), [f32; 3], ChunkMeshBuckets)],
         camera: &Camera,
     ) -> Self {
         let size = window.inner_size();
@@ -73,7 +95,7 @@ impl Renderer {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
-            }).await.unwrap();
+        }).await.unwrap();
 
         let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default(), None).await.unwrap();
 
@@ -97,6 +119,29 @@ impl Renderer {
             label: Some("Camera Buffer"),
             contents: bytemuck::cast_slice(&view_proj),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let camera_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+            label: Some("cameraa_bind_group_layout"),
+        });
+
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout: &camera_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+            label: Some("camera_bind_group"),
         });
 
         let chunk_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -134,29 +179,124 @@ impl Renderer {
             push_constant_ranges: &[],
         });
 
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Voxel Pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<VoxelVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Uint32,
+        let make_voxel_pipeline = |label: &str, fs_entry: &str, depth_write: bool, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<VoxelVertex>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Uint32,
+                        }],
                     }],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: depth_write,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let opaque_pipeline = make_voxel_pipeline("Voxel Opaque Pipeline", "fs_main", true, wgpu::BlendState::REPLACE);
+        let cutout_pipeline = make_voxel_pipeline("Voxel Cutout Pipeline", "fs_cutout", true, wgpu::BlendState::REPLACE);
+        let translucent_pipeline = make_voxel_pipeline("Voxel Translucent Pipeline", "fs_translucent", false, wgpu::BlendState::ALPHA_BLENDING);
+
+        let item_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Item Entity Shader"),
+            source: wgpu::ShaderSource::Wgsl(r#"
+                struct CameraUniform {
+                    view_proj: mat4x4<f32>,
+                };
+                @group(0) @binding(0) var<uniform> camera: CameraUniform;
+                @group(1) @binding(0) var tex_array: texture_2d_array<f32>;
+                @group(1) @binding(1) var tex_sampler: sampler;
+                struct ItemIn {
+                    @location(0) pos: vec3<f32>,
+                    @location(1) uv: vec2<f32>,
+                    @location(2) tex_layer: u32,
+                    @location(3) shade: f32,
+                };
+                struct ItemOut {
+                    @builtin(position) clip_pos: vec4<f32>,
+                    @location(0) uv: vec2<f32>,
+                    @location(1) @interpolate(flat) tex_layer: u32,
+                    @location(2) shade: f32,
+                };
+                @vertex fn vs_item(in: ItemIn) -> ItemOut {
+                    var out: ItemOut;
+                    out.clip_pos = camera.view_proj * vec4<f32>(in.pos, 1.0);
+                    out.uv = in.uv;
+                    out.tex_layer = in.tex_layer;
+                    out.shade = in.shade;
+                    return out;
+                }
+                @fragment fn fs_item(in: ItemOut) -> @location(0) vec4<f32> {
+                    let tex = textureSample(tex_array, tex_sampler, in.uv, i32(in.tex_layer));
+                    if (tex.a < 0.1) { discard; }
+                    return vec4<f32>(tex.rgb * in.shade, tex.a);
+                }
+                "#.into(),
+            ),
+        });
+
+        let item_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Item Pipeline Layout"),
+            bind_group_layouts: &[&camera_bind_group_layout, &texture_bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let item_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Item Entity Pipeline"),
+            layout: Some(&item_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &item_shader,
+                entry_point: Some("vs_item"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ItemEntityVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                        wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x2 },
+                        wgpu::VertexAttribute { offset: 20, shader_location: 2, format: wgpu::VertexFormat::Uint32 },
+                        wgpu::VertexAttribute { offset: 24, shader_location: 3, format: wgpu::VertexFormat::Float32 },
+                    ],
                 }],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
+                module: &item_shader,
+                entry_point: Some("fs_item"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -179,11 +319,10 @@ impl Renderer {
             cache: None,
         });
 
-        // let (overlay_buffer, overlay_bind_group, overlay_pipeline) = Self::create_overlay(&device, &queue, &config);
         let (overlay_buffer, overlay_bind_group, overlay_pipeline, gui_quad_vertex_buffer, gui_quad_index_buffer) = Self::create_overlay(&device, &config);
 
         let mut chunk_meshes = HashMap::with_capacity(chunks_data.len());
-        for (coord, offset, vertices, indices) in chunks_data {
+        for (coord, offset, buckets) in chunks_data {
             chunk_meshes.insert(
                 *coord,
                 Self::build_chunk_gpu(
@@ -191,8 +330,7 @@ impl Renderer {
                     &chunk_bind_group_layout,
                     &camera_buffer,
                     *offset,
-                    vertices,
-                    indices,
+                    buckets,
                 ),
             );
         }
@@ -202,10 +340,15 @@ impl Renderer {
             device,
             queue,
             config,
-            render_pipeline,
+            opaque_pipeline,
+            cutout_pipeline,
+            translucent_pipeline,
+            item_pipeline,
             overlay_pipeline,
             depth_view,
             camera_buffer,
+            camera_bind_group_layout,
+            camera_bind_group,
             chunk_bind_group_layout,
             texture_bind_group,
             overlay_buffer,
@@ -218,13 +361,42 @@ impl Renderer {
         }
     }
 
+    fn build_bucket_gpu(
+        device: &wgpu::Device,
+        label_prefix: &str,
+        vertices: &[VoxelVertex],
+        indices: &[u32],
+    ) -> GpuDrawBuffer {
+        if indices.is_empty() || vertices.is_empty() {
+            return GpuDrawBuffer {
+                vertex_buffer: None,
+                index_buffer: None,
+                num_indices: 0,
+            }
+        }
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label_prefix} Vertex Buffer")),
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label_prefix} Index Buffer")),
+            contents: bytemuck::cast_slice(indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        GpuDrawBuffer {
+            vertex_buffer: Some(vertex_buffer),
+            index_buffer: Some(index_buffer),
+            num_indices: indices.len() as u32,
+        }
+    }
+
     fn build_chunk_gpu(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         camera_buffer: &wgpu::Buffer,
         offset: [f32; 3],
-        vertices: &[VoxelVertex],
-        indices: &[u32],
+        buckets: &ChunkMeshBuckets,
     ) -> ChunkMeshGpu {
         let offset_uniform = ChunkOffsetUniform {
             offset,
@@ -249,21 +421,11 @@ impl Renderer {
             ],
             label: Some("chunk_bind_group"),
         });
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Vertex Buffer"),
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Index Buffer"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
         ChunkMeshGpu {
             offset,
-            vertex_buffer,
-            index_buffer,
-            num_indices: indices.len() as u32,
+            opaque: Self::build_bucket_gpu(device, "Opaque", &buckets.opaque.vertices, &buckets.opaque.indices),
+            alpha_cutout: Self::build_bucket_gpu(device, "Cutout", &buckets.alpha_cutout.vertices, &buckets.alpha_cutout.indices),
+            translucent: Self::build_bucket_gpu(device, "Translucent", &buckets.translucent.vertices, &buckets.translucent.indices),
             offset_buffer,
             bind_group,
         }
@@ -292,21 +454,15 @@ impl Renderer {
         &mut self,
         coord: (i32, i32),
         offset: [f32; 3],
-        vertices: &[VoxelVertex],
-        indices: &[u32],
+        buckets: &ChunkMeshBuckets,
     ) {
         if let Some(cm) = self.chunk_meshes.get_mut(&coord) {
-            cm.vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Vertex Buffer"),
-                contents: bytemuck::cast_slice(vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            cm.index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Index Buffer"),
-                contents: bytemuck::cast_slice(indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            cm.num_indices = indices.len() as u32;
+            cm.offset = offset;
+            let offset_uniform = ChunkOffsetUniform { offset, _pad: 0.0 };
+            self.queue.write_buffer(&cm.offset_buffer, 0, bytemuck::bytes_of(&offset_uniform));
+            cm.opaque = Self::build_bucket_gpu(&self.device, "Opaque", &buckets.opaque.vertices, &buckets.opaque.indices);
+            cm.alpha_cutout = Self::build_bucket_gpu(&self.device, "Cutout", &buckets.alpha_cutout.vertices, &buckets.alpha_cutout.indices);
+            cm.translucent = Self::build_bucket_gpu(&self.device, "Translucent", &buckets.translucent.vertices, &buckets.translucent.indices);
         } else {
             self.chunk_meshes.insert(
                 coord,
@@ -315,8 +471,7 @@ impl Renderer {
                     &self.chunk_bind_group_layout,
                     &self.camera_buffer,
                     offset,
-                    vertices,
-                    indices,
+                    buckets,
                 ),
             );
         }
@@ -674,8 +829,6 @@ impl Renderer {
         quad3d: [glam::Vec3; 4],
         texels: &[[[f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE],
         shade: f32,
-        camera: &Camera,
-        world: &World,
         project: &impl Fn(glam::Vec3) -> Option<glam::Vec2>,
         out: &mut Vec<GuiQuadInstance>,
     ) {
@@ -685,16 +838,9 @@ impl Renderer {
         for ty in 0..BLOCK_TEX_SIZE {
             let v0 = ty as f32 / n;
             let v1 = (ty + 1) as f32 / n;
-            let vm = (v0 + v1) * 0.5;
             for tx in 0..BLOCK_TEX_SIZE {
                 let u0 = tx as f32 / n;
                 let u1 = (tx + 1) as f32 / n;
-                let um = (u0 + u1) * 0.5;
-
-                let center3d = quad3d[0] + u_vec * um + v_vec * vm;
-                if world.is_segment_occluded(camera.position, center3d) {
-                    continue;
-                }
 
                 let w00 = quad3d[0] + u_vec * u0 + v_vec * v0;
                 let w10 = quad3d[0] + u_vec * u1 + v_vec * v0;
@@ -722,6 +868,62 @@ impl Renderer {
             }
         }
     }
+
+    fn build_item_entities_3d_mesh(world: &World) -> (Vec<ItemEntityVertex>, Vec<u32>) {
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let half = ITEM_ENTITY_SIZE * 0.5;
+
+        let item_layers = |kind: BlockKind| -> Option<(u32, u32)> {
+            match kind {
+                BlockKind::Grass => Some((0, 1)),
+                BlockKind::Dirt => Some((2, 2)),
+                BlockKind::Stone => Some((3, 3)),
+                BlockKind::Air => None,
+            }
+        };
+
+        for chunk in world.chunks.values() {
+            for ent in &chunk.item_entities {
+                let Some((top_layer, side_layer)) = item_layers(ent.kind) else { continue };
+                let c = ent.position;
+                let p000 = [c.x - half, c.y - half, c.z - half];
+                let p100 = [c.x + half, c.y - half, c.z - half];
+                let p110 = [c.x + half, c.y + half, c.z - half];
+                let p010 = [c.x - half, c.y + half, c.z - half];
+                let p001 = [c.x - half, c.y - half, c.z + half];
+                let p101 = [c.x + half, c.y - half, c.z + half];
+                let p111 = [c.x + half, c.y + half, c.z + half];
+                let p011 = [c.x - half, c.y + half, c.z + half];
+
+                let faces: [([[f32; 3]; 4], u32, f32); 6] = [
+                    ([p011, p111, p110, p010], top_layer, 1.0),
+                    ([p000, p100, p101, p001], side_layer, 0.55),
+                    ([p101, p100, p110, p111], side_layer, 0.72),
+                    ([p000, p001, p011, p010], side_layer, 0.78),
+                    ([p001, p101, p111, p011], side_layer, 0.86),
+                    ([p100, p000, p010, p110], side_layer, 0.65),
+                ];
+
+                let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+                for (quad, layer, shade) in faces {
+                    let base = verts.len() as u32;
+                    for i in 0..4 {
+                        verts.push(ItemEntityVertex {
+                            pos: quad[i],
+                            uv: uvs[i],
+                            tex_layer: layer,
+                            shade,
+                        });
+                    }
+                    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                }
+            }
+        }
+
+        (verts, indices)
+    }
+
 
     fn push_textured_face_2d(
         origin: glam::Vec2,
@@ -805,9 +1007,34 @@ impl Renderer {
         let front_bot = glam::Vec2::new(front_c.x, front_c.y + edge_h);
         let left_bot = glam::Vec2::new(left_c.x, left_c.y + edge_h);
 
-        Self::push_textured_face_2d(top_c, right_c - top_c, left_c - top_c, &top_tex, 1.0, out);
-        Self::push_textured_face_2d(left_c, front_c - left_c, left_bot - left_c, &side_tex , 0.84, out);
-        Self::push_textured_face_2d(front_c, right_c - front_c, front_bot - front_c, &side_tex, 0.68, out);
+        let draw_mini_face = |origin: glam::Vec2, u_ax: glam::Vec2, v_ax: glam::Vec2, tex: &[[[f32; 4]; BLOCK_TEX_SIZE]; BLOCK_TEX_SIZE], shade: f32, o: &mut Vec<GuiQuadInstance>| {
+            let n = BLOCK_TEX_SIZE as f32;
+            for ty in 0..BLOCK_TEX_SIZE {
+                let v0 = ty as f32 / n;
+                let v1 = (ty + 1) as f32 / n;
+                for tx in 0..BLOCK_TEX_SIZE {
+                    let u0 = tx as f32 / n;
+                    let u1 = (tx + 1) as f32 / n;
+                    let p0 = origin + u_ax * u0 + v_ax * v0;
+                    let p1 = origin + u_ax * u1 + v_ax * v0;
+                    let p2 = origin + u_ax * u1 + v_ax * v1;
+                    let p3 = origin + u_ax * u0 + v_ax * v1;
+                    let base = tex[ty][tx];
+                    let col = [(base[0] * shade).clamp(0.0, 1.0), (base[1] * shade).clamp(0.0, 1.0), (base[2] * shade).clamp(0.0, 1.0), base[3]];
+                    let min_x = p0.x.min(p1.x).min(p2.x).min(p3.x);
+                    let max_x = p0.x.max(p1.x).max(p2.x).max(p3.x);
+                    let min_y = p0.x.min(p1.y).min(p2.y).min(p3.y);
+                    let max_y = p0.x.max(p1.y).max(p2.y).max(p3.y);
+                    if max_x - min_x > 0.25 && max_y - min_y > 0.25 {
+                        Self::push_rect(o, min_x, min_y, max_x - min_x, max_y - min_y, col);
+                    }
+                }
+            }
+        };
+
+        draw_mini_face(top_c, right_c - top_c, left_c - top_c, &top_tex, 1.0, out);
+        draw_mini_face(left_c, front_c - left_c, left_bot - left_c, &side_tex, 0.84, out);
+        draw_mini_face(front_c, right_c - front_c, front_bot - front_c, &side_tex, 0.68, out);
 
         let outline_col = [0.06, 0.07, 0.09, 0.92];
         let lw = (1.15 * s).max(1.0);
@@ -825,6 +1052,85 @@ impl Renderer {
             Self::push_oriented_segment(a, b,  lw, outline_col, out);
         }
     }
+   
+    // fn push_item_entities_quads(
+    //     &self,
+    //     camera: &Camera,
+    //     world: &World,
+    //     out: &mut Vec<GuiQuadInstance>,
+    // ) {
+    //     let vp = camera.build_view_projection_matrix();
+    //     let w = self.config.width as f32;
+    //     let h = self.config.height as f32;
+    //     let s = compute_gui_scale(w, h);
+    //     let half = ITEM_ENTITY_SIZE * 0.5;
+    //     let project = |p: glam::Vec3| -> Option<glam::Vec2> {
+    //         let clip = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
+    //         if clip.w > 0.01 {
+    //             let ndc = clip.truncate() / clip.w;
+    //             Some(glam::Vec2::new(
+    //                 (ndc.x * 0.5 + 0.5) * w,
+    //                 (1.0 - (ndc.y * 0.5 + 0.5)) * h,
+    //             ))
+    //         } else {
+    //             None
+    //         }
+    //     };
+    //     for chunk in world.chunks.values() {
+    //         for ent in &chunk.item_entities {
+    //             if world.is_segment_occluded(camera.position, ent.position) {
+    //                 continue;
+    //             }
+    //             let (Some(top_tex), Some(side_tex)) = (
+    //                 ent.kind.generate_face_pixels(true),
+    //                 ent.kind.generate_face_pixels(false),
+    //             ) else {
+    //                 continue;
+    //             };
+    //             let c = ent.position;
+    //             let p000 = glam::Vec3::new(c.x - half, c.y - half, c.z - half);
+    //             let p100 = glam::Vec3::new(c.x + half, c.y - half, c.z - half);
+    //             let p110 = glam::Vec3::new(c.x + half, c.y + half, c.z - half);
+    //             let p010 = glam::Vec3::new(c.x - half, c.y + half, c.z - half);
+    //             let p001 = glam::Vec3::new(c.x - half, c.y - half, c.z + half);
+    //             let p101 = glam::Vec3::new(c.x + half, c.y - half, c.z + half);
+    //             let p111 = glam::Vec3::new(c.x + half, c.y + half, c.z + half);
+    //             let p011 = glam::Vec3::new(c.x - half, c.y + half, c.z + half);
+    //             let faces: [([glam::Vec3; 4], glam::Vec3, &[[[f32; 4]; 16]; 16], f32); 6] = [
+    //                 ([p011, p111, p110, p010], glam::Vec3::Y, &top_tex, 1.0),
+    //                 ([p000, p100, p101, p001], -glam::Vec3::Y, &side_tex, 0.55),
+    //                 ([p101, p100, p110, p111], glam::Vec3::X, &side_tex, 0.72),
+    //                 ([p000, p001, p011, p010], -glam::Vec3::X, &side_tex, 0.78),
+    //                 ([p001, p101, p111, p011], glam::Vec3::Z, &side_tex, 0.86),
+    //                 ([p100, p000, p010, p110], -glam::Vec3::Z, &side_tex, 0.65),
+    //             ];
+    //             for (quad3d, normal, tex, shade) in faces {
+    //                 let face_center = (quad3d[0] + quad3d[1] + quad3d[2] + quad3d[3]) * 0.25;
+    //                 if (camera.position - face_center).dot(normal) <= 0.0 {
+    //                     continue;
+    //                 }
+    //                 Self::push_textured_face(quad3d, tex, shade, &project, out);
+    //                 let lw = (1.0 * s).max(0.75);
+    //                 for (a3, b3) in [
+    //                     (quad3d[0], quad3d[1]),
+    //                     (quad3d[1], quad3d[2]),
+    //                     (quad3d[2], quad3d[3]),
+    //                     (quad3d[3], quad3d[0]),
+    //                 ] {
+    //                     // let occluded = world.is_segment_occluded(camera.position, a3)
+    //                     //     || world.is_segment_occluded(camera.position, b3)
+    //                     //     || world.is_segment_occluded(camera.position, a3.lerp(b3, 0.5));
+    //                     // if occluded {
+    //                     //     continue;
+    //                     // }
+    //                     if let (Some(a), Some(b)) = (project(a3), project(b3)) {
+    //                         Self::push_oriented_segment(a, b, lw, [0.06, 0.07, 0.09, 0.85], out);
+    //                     }
+    //                 }
+    //             }
+    //         }
+    //     }
+    // }
 
     fn push_item_stack_quads(
         stack:ItemStack,
@@ -1230,87 +1536,7 @@ impl Renderer {
         }
     }
 
-    fn push_item_entities_quads(
-        &self,
-        camera: &Camera,
-        world: &World,
-        out: &mut Vec<GuiQuadInstance>,
-    ) {
-        let vp = camera.build_view_projection_matrix();
-        let w = self.config.width as f32;
-        let h = self.config.height as f32;
-        let s = compute_gui_scale(w, h);
-        let half = ITEM_ENTITY_SIZE * 0.5;
-
-        let project = |p: glam::Vec3| -> Option<glam::Vec2> {
-            let clip = vp * glam::Vec4::new(p.x, p.y, p.z, 1.0);
-            if clip.w > 0.01 {
-                let ndc = clip.truncate() / clip.w;
-                Some(glam::Vec2::new(
-                    (ndc.x * 0.5 + 0.5) * w,
-                    (1.0 - (ndc.y * 0.5 + 0.5)) * h,
-                ))
-            } else {
-                None
-            }
-        };
-
-        for chunk in world.chunks.values() {
-            for ent in &chunk.item_entities {
-                let (Some(top_tex), Some(side_tex)) = (
-                    ent.kind.generate_face_pixels(true),
-                    ent.kind.generate_face_pixels(false),
-                ) else {
-                    continue;
-                };
-
-                let c = ent.position;
-                let p000 = glam::Vec3::new(c.x - half, c.y - half, c.z - half);
-                let p100 = glam::Vec3::new(c.x + half, c.y - half, c.z - half);
-                let p110 = glam::Vec3::new(c.x + half, c.y + half, c.z - half);
-                let p010 = glam::Vec3::new(c.x - half, c.y + half, c.z - half);
-                let p001 = glam::Vec3::new(c.x - half, c.y - half, c.z + half);
-                let p101 = glam::Vec3::new(c.x + half, c.y - half, c.z + half);
-                let p111 = glam::Vec3::new(c.x + half, c.y + half, c.z + half);
-                let p011 = glam::Vec3::new(c.x - half, c.y + half, c.z + half);
-
-                let faces: [([glam::Vec3; 4], glam::Vec3, &[[[f32; 4]; 16]; 16], f32); 6] = [
-                    ([p011, p111, p110, p010], glam::Vec3::Y, &top_tex, 1.0),
-                    ([p000, p100, p101, p001], -glam::Vec3::Y, &side_tex, 0.55),
-                    ([p101, p100, p110, p111], glam::Vec3::X, &side_tex, 0.72),
-                    ([p000, p001, p011, p010], -glam::Vec3::X, &side_tex, 0.78),
-                    ([p001, p101, p111, p011], glam::Vec3::Z, &side_tex, 0.86),
-                    ([p100, p000, p010, p110], -glam::Vec3::Z, &side_tex, 0.65),
-                ];
-
-                for (quad3d, normal, tex, shade) in faces {
-                    let face_center = (quad3d[0] + quad3d[1] + quad3d[2] + quad3d[3]) * 0.25;
-                    if (camera.position - face_center).dot(normal) <= 0.0 {
-                        continue;
-                    }
-                    Self::push_textured_face(quad3d, tex, shade, camera, world, &project, out);
-                    let lw = (1.0 * s).max(0.75);
-                    for (a3, b3) in [
-                        (quad3d[0], quad3d[1]),
-                        (quad3d[1], quad3d[2]),
-                        (quad3d[2], quad3d[3]),
-                        (quad3d[3], quad3d[0]),
-                    ] {
-                        let occluded = world.is_segment_occluded(camera.position, a3)
-                            || world.is_segment_occluded(camera.position, b3)
-                            || world.is_segment_occluded(camera.position, a3.lerp(b3, 0.5));
-                        if occluded {
-                            continue;
-                        }
-                        if let (Some(a), Some(b)) = (project(a3), project(b3)) {
-                            Self::push_oriented_segment(a, b, lw, [0.06, 0.07, 0.09, 0.85], out);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    
     pub fn render(
         &mut self,
         screen_mode: ScreenMode,
@@ -1327,10 +1553,12 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.overlay_buffer, 0, bytemuck::bytes_of(&uniform));
 
+        let (item_verts, item_indices) = Self::build_item_entities_3d_mesh(world);
+
         let mut gui_instances = Vec::new();
         match screen_mode {
             ScreenMode::Playing => {
-                self.push_item_entities_quads(camera, world, &mut gui_instances);
+                // self.push_item_entities_quads(camera, world, &mut gui_instances);
                 self.push_crosshair_quads(&mut gui_instances);
                 if let Some(tb) = target_block {
                     self.push_target_block_highlight_quads(camera, world, tb, &mut gui_instances);
@@ -1338,7 +1566,7 @@ impl Renderer {
                 self.push_hotbar_quads(inventory, &mut gui_instances);
             }
             ScreenMode::Inventory => {
-                self.push_item_entities_quads(camera, world, &mut gui_instances);
+                // self.push_item_entities_quads(camera, world, &mut gui_instances);
                 self.push_inventory_quads(inventory, cursor_pos, &mut gui_instances);
                 self.push_hotbar_quads(inventory, &mut gui_instances);
             }
@@ -1381,25 +1609,93 @@ impl Renderer {
                 occlusion_query_set: None,
             });
 
-            render_pass.set_pipeline(&self.render_pipeline);
-            // render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            render_pass.set_pipeline(&self.opaque_pipeline);
             render_pass.set_bind_group(1, &self.texture_bind_group, &[]);
             for cm in self.chunk_meshes.values() {
-                if cm.num_indices > 0 {
+                if cm.opaque.num_indices > 0 {
+                    if let (Some(vb), Some(ib)) = (&cm.opaque.vertex_buffer, &cm.opaque.index_buffer) {
+                        render_pass.set_bind_group(0, &cm.bind_group, &[]);
+                        render_pass.set_vertex_buffer(0, vb.slice(..));
+                        render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        render_pass.draw_indexed(0..cm.opaque.num_indices, 0, 0..1);
+                    }
+                }
+            }
+
+            render_pass.set_pipeline(&self.cutout_pipeline);
+            for cm in self.chunk_meshes.values() {
+                if cm.alpha_cutout.num_indices > 0 {
+                    if let (Some(vb), Some(ib)) = (&cm.alpha_cutout.vertex_buffer, &cm.alpha_cutout.index_buffer) {
+                        render_pass.set_bind_group(0, &cm.bind_group, &[]);
+                        render_pass.set_vertex_buffer(0, vb.slice(..));
+                        render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        render_pass.draw_indexed(0..cm.opaque.num_indices, 0, 0..1);
+                    }
+                }
+            }
+
+            render_pass.set_pipeline(&self.translucent_pipeline);
+            let mut sorted_translucent: Vec<&ChunkMeshGpu> = self.chunk_meshes.values().filter(|cm| cm.translucent.num_indices > 0).collect();
+            sorted_translucent.sort_by(|a, b| {
+                let ca = glam::Vec3::from_array(a.offset) + glam::Vec3::splat(8.0);
+                let cb = glam::Vec3::from_array(b.offset) + glam::Vec3::splat(8.0);
+                let da = camera.position.distance_squared(ca);
+                let db = camera.position.distance_squared(cb);
+                db.total_cmp(&da)
+            });
+            for cm in sorted_translucent {
+                if let (Some(vb), Some(ib)) = (&cm.translucent.vertex_buffer, &cm.translucent.index_buffer) {
                     render_pass.set_bind_group(0, &cm.bind_group, &[]);
-                    render_pass.set_vertex_buffer(0, cm.vertex_buffer.slice(..));
-                    render_pass.set_index_buffer(cm.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    render_pass.draw_indexed(0..cm.num_indices, 0, 0..1);
+                    render_pass.set_vertex_buffer(0, vb.slice(..));
+                    render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    render_pass.draw_indexed(0..cm.opaque.num_indices, 0, 0..1);
                 }
             }
         }
 
+        if !item_indices.is_empty() && !item_verts.is_empty() && screen_mode != ScreenMode::Paused {
+            let item_vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Item Entity Vertex Buffer"),
+                contents: bytemuck::cast_slice(&item_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let item_ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Item Entity Index Buffer"),
+                contents: bytemuck::cast_slice(&item_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+
+            let mut item_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Item Entities Depth Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            item_pass.set_pipeline(&self.item_pipeline);
+            item_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            item_pass.set_bind_group(1, &self.texture_bind_group, &[]);
+            item_pass.set_vertex_buffer(0, item_vb.slice(..));
+            item_pass.set_index_buffer(item_ib.slice(..), wgpu::IndexFormat::Uint32);
+            item_pass.draw_indexed(0..item_indices.len() as u32, 0, 0..1);
+        }
+
         if !gui_instances.is_empty(){
-            // let instance_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            //     label: Some("GUI Instance Buffer"),
-            //     contents: bytemuck::cast_slice(&gui_instances),
-            //     usage: wgpu::BufferUsages::VERTEX,
-            // });
             if self.gui_instance_capacity < gui_instances.len() {
                 let new_cap = gui_instances.len().next_power_of_two().max(64);
                 self.gui_instance_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {

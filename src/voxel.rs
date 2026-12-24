@@ -23,6 +23,13 @@ pub struct ItemEntity {
     pub pickup_delay: f32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RenderPassBucket {
+    Opaque,
+    AlphaCutout,
+    Translucent,
+}
+
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -33,6 +40,12 @@ pub enum BlockKind {
 }
 
 impl BlockKind {
+    pub const fn render_pass_bucket(self) -> RenderPassBucket {
+        match self {
+            Self::Air => RenderPassBucket::Opaque,
+            Self::Grass | Self::Dirt | Self::Stone => RenderPassBucket::Opaque,
+        }
+    }
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Grass => "GRASS BLOCK",
@@ -492,7 +505,7 @@ impl World {
 
                 let dist_to_body = ent.position.distance(pickup_target);
                 let dist_to_feet = ent.position.distance(player_pos);
-                if dist_to_body.min(dist_to_feet) <= ITEM_PICKUP_RADIUS && ent.pickup_delay < 0.0 {
+                if dist_to_body.min(dist_to_feet) <= ITEM_PICKUP_RADIUS && ent.pickup_delay <= 0.0 {
                     let leftover = inventory.add_item(ent.kind, ent.count);
                     if leftover == 0 {
                         continue;
