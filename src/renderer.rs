@@ -6,7 +6,8 @@ use winit::window::Window;
 use crate::mesher::ChunkMeshBuckets;
 
 use crate::camera::Camera;
-use crate::gui::{compute_gui_scale, GuiElement, GuiLabel, GuiTextField, Rect, hotbar_slot_rects, inventory_grid_rects, ScreenMode};
+use crate::gui::{compute_gui_scale, GuiButton, GuiElement, GuiLabel, GuiScreen, GuiTextField, Rect, hotbar_slot_rects, inventory_grid_rects, ScreenMode};
+use crate::info_hud::{HudSide, InfoLineConfig};
 use crate::inventory::{Inventory, ItemStack, HOTBAR_SLOTS, HOTBAR_START_INDEX, INVENTORY_SLOTS};
 use crate::voxel::{VoxelVertex, World, BlockKind, BLOCK_TEX_SIZE, ITEM_ENTITY_SIZE};
 
@@ -633,19 +634,19 @@ impl Renderer {
         }
     }
 
-    fn push_text_field_quads(tf: &GuiTextField, out: &mut Vec<GuiQuadInstance>) {
+    fn push_text_field_quads(tf: &GuiTextField, out: &mut Vec<GuiQuadInstance>, clip: Option<Rect>) {
         let bg = if tf.focused {
             tf.focused_bg_color
         } else {
             tf.bg_color
         };
-        Self::push_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, tf.rect.h, bg);
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, tf.rect.h, bg, clip);
 
         let bw = 1.5;
-        Self::push_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, bw, tf.border_color);
-        Self::push_rect(out, tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw, tf.border_color);
-        Self::push_rect(out, tf.rect.x, tf.rect.y, bw, tf.rect.h, tf.border_color);
-        Self::push_rect(out, tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h, tf.border_color);
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, bw, tf.border_color, clip);
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw, tf.border_color, clip);
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, bw, tf.rect.h, tf.border_color, clip);
+        Self::push_clipped_rect(out, tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h, tf.border_color, clip);
 
         let scale = tf.text_scale.max(1.0);
         let pad_x = 8.0 * (scale * 0.5).max(0.5);
@@ -654,10 +655,18 @@ impl Renderer {
         let inner = Rect::new(tf.rect.x + pad_x, tf.rect.y + 2.0, (tf.rect.w - pad_x * 2.0).max(0.0), (tf.rect.h - 4.0).max(0.0),);
 
         if tf.text.is_empty() {
-            Self::push_text_in_bounds(&tf.placeholder, inner, inner.x, ty, scale, tf.placeholder_color, out, None);
+            Self::push_text_in_bounds(&tf.placeholder, inner, inner.x, ty, scale, tf.placeholder_color, out, clip);
         } else {
-            Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out, None);
+            Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out, clip);
         }
+    }
+
+    fn push_button_quads(btn: &GuiButton, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>, clip: Option<Rect>) {
+        let can_hover = clip.is_none_or(|c| c.contains(cursor[0], cursor[1]));
+        let hovered = can_hover && btn.rect.contains(cursor[0], cursor[1]); 
+        let col = if hovered { btn.hover_color } else { btn.color }; 
+        Self::push_clipped_rect(out, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, col, clip); 
+        Self::push_centered_text(&btn.label, btn.rect, btn.text_scale, btn.text_color, out, clip); 
     }
 
     fn collect_gui_quads(
@@ -673,7 +682,7 @@ impl Renderer {
                     Self::collect_gui_quads(child, cursor, out, clip);
                 }
             }
-            GuiElement::ScrollArea { rect, color, scroll_y, content_height, scale, children } => {
+            GuiElement::ScrollArea { rect, color, scroll_y, element_size, gap, items, scale, children } => {
                 Self::push_clipped_rect(out, rect.x, rect.y, rect.w, rect.h, *color, clip);
                 let child_clip = Some(match clip {
                     Some(c) => Rect::new(
@@ -684,25 +693,46 @@ impl Renderer {
                     ),
                     None => *rect,
                 });
+                for item in items {
+                    if item.bg_color[3] > 0.0 {
+                        Self::push_clipped_rect(out, item.rect.x, item.rect.y, item.rect.w, item.rect.h, item.bg_color, child_clip);
+                    }
+                    for lbl in &item.labels {
+                        Self::push_label_quads(lbl, out, child_clip);
+                    }
+                    for btn in &item.buttons {
+                        Self::push_button_quads(btn, cursor, out, child_clip);
+                    }
+                    for tf in &item.text_fields {
+                        Self::push_text_field_quads(tf, out, child_clip);
+                    }
+                }
                 for child in children {
                     Self::collect_gui_quads(child, cursor, out, child_clip);
                 }
-                if *content_height > rect.h && *content_height > 0.0 {
+                let count = if !items.is_empty() { items.len() as f32 } else { children.len() as f32 };
+                let content_height = if count > 0.0 {
+                    count * *element_size + (count - 1.0).max(0.0) * *gap
+                } else {
+                    0.0
+                };
+                if content_height > rect.h && content_height > 0.0 {
                     let bar_w = 6.0 * scale.max(0.5);
                     let bar_x = rect.x + rect.w - bar_w - 2.0 * scale.max(0.5);
-                    let ratio = (rect.h / *content_height).clamp(0.15, 1.0);
+                    let ratio = (rect.h / content_height).clamp(0.15, 1.0);
                     let thumb_h = rect.h * ratio;
-                    let max_scroll = (*content_height - rect.h).max(1.0);
+                    let max_scroll = (content_height - rect.h).max(1.0);
                     let thumb_y = rect.y + (*scroll_y / max_scroll).clamp(0.0, 1.0) * (rect.h - thumb_h);
                     Self::push_clipped_rect(out, bar_x, thumb_y, bar_w, thumb_h, [0.55, 0.58, 0.65, 0.85], child_clip);
                 }
             }
             GuiElement::Button(btn) => {
-                let can_hover = clip.is_none_or(|c| c.contains(cursor[0], cursor[1]));
-                let hovered = can_hover && btn.rect.contains(cursor[0], cursor[1]);
-                let col = if hovered { btn.hover_color } else { btn.color };
-                Self::push_clipped_rect(out, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, col, clip);
-                Self::push_centered_text(&btn.label, btn.rect, btn.text_scale, btn.text_color, out, clip);
+                Self::push_button_quads(btn, cursor, out, clip);
+                // let can_hover = clip.is_none_or(|c| c.contains(cursor[0], cursor[1]));
+                // let hovered = can_hover && btn.rect.contains(cursor[0], cursor[1]);
+                // let col = if hovered { btn.hover_color } else { btn.color };
+                // Self::push_clipped_rect(out, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, col, clip);
+                // Self::push_centered_text(&btn.label, btn.rect, btn.text_scale, btn.text_color, out, clip);
             }
             GuiElement::Slider(slider) => {
                 let s = slider.scale.max(1.0);
@@ -766,7 +796,7 @@ impl Renderer {
                 }
             }
             GuiElement::TextField(tf) => {
-                Self::push_text_field_quads(tf, out);
+                Self::push_text_field_quads(tf, out, clip);
             }
             GuiElement::Label(lbl) => {
                 Self::push_label_quads(lbl, out, clip);
@@ -896,17 +926,16 @@ impl Renderer {
                 let p111 = [c.x + half, c.y + half, c.z + half];
                 let p011 = [c.x - half, c.y + half, c.z + half];
 
-                let faces: [([[f32; 3]; 4], u32, f32); 6] = [
-                    ([p011, p111, p110, p010], top_layer, 1.0),
-                    ([p000, p100, p101, p001], side_layer, 0.55),
-                    ([p101, p100, p110, p111], side_layer, 0.72),
-                    ([p000, p001, p011, p010], side_layer, 0.78),
-                    ([p001, p101, p111, p011], side_layer, 0.86),
-                    ([p100, p000, p010, p110], side_layer, 0.65),
+                let faces: [([[f32; 3]; 4], u32, f32, [[f32; 2]; 4]); 6] = [
+                    ([p011, p111, p110, p010], top_layer, 1.0, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+                    ([p000, p100, p101, p001], side_layer, 0.55, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+                    ([p101, p100, p110, p111], side_layer, 0.72, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+                    ([p000, p001, p011, p010], side_layer, 0.78, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+                    ([p001, p101, p111, p011], side_layer, 0.86, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+                    ([p100, p000, p010, p110], side_layer, 0.65, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
                 ];
 
-                let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                for (quad, layer, shade) in faces {
+                for (quad, layer, shade, uvs) in faces {
                     let base = verts.len() as u32;
                     for i in 0..4 {
                         verts.push(ItemEntityVertex {
@@ -1023,8 +1052,8 @@ impl Renderer {
                     let col = [(base[0] * shade).clamp(0.0, 1.0), (base[1] * shade).clamp(0.0, 1.0), (base[2] * shade).clamp(0.0, 1.0), base[3]];
                     let min_x = p0.x.min(p1.x).min(p2.x).min(p3.x);
                     let max_x = p0.x.max(p1.x).max(p2.x).max(p3.x);
-                    let min_y = p0.x.min(p1.y).min(p2.y).min(p3.y);
-                    let max_y = p0.x.max(p1.y).max(p2.y).max(p3.y);
+                    let min_y = p0.y.min(p1.y).min(p2.y).min(p3.y);
+                    let max_y = p0.y.max(p1.y).max(p2.y).max(p3.y);
                     if max_x - min_x > 0.25 && max_y - min_y > 0.25 {
                         Self::push_rect(o, min_x, min_y, max_x - min_x, max_y - min_y, col);
                     }
@@ -1302,6 +1331,48 @@ impl Renderer {
         }
     }
 
+    fn push_info_hud_quads(
+        &self,
+        hud_lines: &[(InfoLineConfig, String)],
+        out: &mut Vec<GuiQuadInstance>,
+    ) {
+        if hud_lines.is_empty() {
+            return;
+        }
+        let w = self.config.width as f32;
+        let h = self.config.height as f32;
+        let s = compute_gui_scale(w, h);
+        let text_scale = (1.4 * s).max(1.0);
+        let pixel_w = text_scale.round().max(1.0);
+        let line_h = 7.0 * pixel_w + 5.0 * s;
+        let margin_x = 12.0 * s;
+        let start_y = 12.0 * s;
+
+        let mut left_row = 0usize;
+        let mut right_row = 0usize;
+
+        for (cfg, text) in hud_lines {
+            let char_count = text.chars().count() as f32;
+            let text_w = (char_count * 6.0 - 1.0).max(0.0) * pixel_w;
+            let (x, y) = match cfg.side {
+                HudSide::Left => {
+                    let row_y = start_y + left_row as f32 * line_h;
+                    left_row += 1;
+                    (margin_x, row_y)
+                }
+                HudSide::Right => {
+                    let row_y = start_y + right_row as f32 * line_h;
+                    right_row += 1;
+                    ((w - margin_x - text_w).max(margin_x), row_y)
+                }
+            };
+
+            let bg_rect = Rect::new(x - 4.0 * s, y - 2.0 * s, text_w + 8.0 * s, 7.0 * pixel_w + 4.0 * s);
+            Self::push_rect(out, bg_rect.x, bg_rect.y, bg_rect.w, bg_rect.h, [0.05, 0.06, 0.08, 0.65]);
+            Self::push_text_in_bounds(text, Rect::new(0.0, 0.0, w, h), x, y, text_scale, cfg.color, out, None);
+        }
+    }
+
     fn push_crosshair_quads(&self, out: &mut Vec<GuiQuadInstance>) {
         let s = compute_gui_scale(self.config.width as f32, self.config.height as f32);
         let cx = self.config.width as f32 * 0.5;
@@ -1543,8 +1614,9 @@ impl Renderer {
         camera: &Camera,
         world: &World,
         inventory: &Inventory,
+        hud_lines: &[(InfoLineConfig, String)],
         target_block: Option<[i32; 3]>,
-        gui_root: Option<&GuiElement>,
+        gui_panels: &[(GuiScreen, GuiElement)],
         cursor_pos: [f32; 2],
     ) -> Result<(), wgpu::SurfaceError> {
         let uniform = GuiUniform {
@@ -1558,23 +1630,29 @@ impl Renderer {
         let mut gui_instances = Vec::new();
         match screen_mode {
             ScreenMode::Playing => {
-                // self.push_item_entities_quads(camera, world, &mut gui_instances);
                 self.push_crosshair_quads(&mut gui_instances);
                 if let Some(tb) = target_block {
                     self.push_target_block_highlight_quads(camera, world, tb, &mut gui_instances);
                 }
                 self.push_hotbar_quads(inventory, &mut gui_instances);
+                self.push_info_hud_quads(hud_lines, &mut gui_instances);
             }
             ScreenMode::Inventory => {
-                // self.push_item_entities_quads(camera, world, &mut gui_instances);
                 self.push_inventory_quads(inventory, cursor_pos, &mut gui_instances);
                 self.push_hotbar_quads(inventory, &mut gui_instances);
+                self.push_info_hud_quads(hud_lines, &mut gui_instances);
             }
             ScreenMode::Paused => {
-                if let Some(root) = gui_root {
-                    Self::collect_gui_quads(root, cursor_pos, &mut gui_instances, None);
-                }
+                // if let Some((_screen, panel_root)) = gui_panels.last() {
+                //     Self::collect_gui_quads(panel_root, cursor_pos, &mut gui_instances, None);
+                // }
             }
+        }
+
+        // let mut sorted_panels: Vec<&(GuiScreen, GuiElement)> = gui_panels.iter().collect();
+        // sorted_panels.sort_by_key(|(screen, _)| screen.priority());
+        for (_screen, panel_root) in gui_panels.iter() {
+            Self::collect_gui_quads(panel_root, cursor_pos, &mut gui_instances, None);
         }
 
         let output = self.surface.get_current_texture()?;
@@ -1629,7 +1707,7 @@ impl Renderer {
                         render_pass.set_bind_group(0, &cm.bind_group, &[]);
                         render_pass.set_vertex_buffer(0, vb.slice(..));
                         render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                        render_pass.draw_indexed(0..cm.opaque.num_indices, 0, 0..1);
+                        render_pass.draw_indexed(0..cm.alpha_cutout.num_indices, 0, 0..1);
                     }
                 }
             }
@@ -1648,7 +1726,7 @@ impl Renderer {
                     render_pass.set_bind_group(0, &cm.bind_group, &[]);
                     render_pass.set_vertex_buffer(0, vb.slice(..));
                     render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    render_pass.draw_indexed(0..cm.opaque.num_indices, 0, 0..1);
+                    render_pass.draw_indexed(0..cm.translucent.num_indices, 0, 0..1);
                 }
             }
         }

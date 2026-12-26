@@ -5,6 +5,7 @@ mod mesher;
 mod player;
 mod renderer;
 mod voxel;
+mod info_hud;
 mod inventory;
 
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use camera::Camera;
 use gui::{inventory_grid_rects, GuiAction, GuiState, ScreenMode};
+use info_hud::InfoHudConfig;
 use inventory::Inventory;
 use keybinds::Keybinds;
 use mesher::{ChunkMeshBuckets, ChunkMeshCache, ChunkNeighbors};
@@ -35,6 +37,7 @@ struct App {
     mesh_caches: HashMap<(i32, i32), ChunkMeshCache>,
     gui: GuiState,
     keybinds: Keybinds,
+    info_hud: InfoHudConfig,
     inventory: Inventory,
     player: Player,  
     camera: Camera,
@@ -52,10 +55,13 @@ impl App {
         let spawn = world.find_spawn_pos();
         let (_, _, has_pending_chunks) = world.sync_around_pos(spawn, None);
         let player = Player::new(spawn);
+        let mut info_hud = InfoHudConfig::new();
+        info_hud.reset_speed_baseline(spawn);
         let mesh_caches = world.chunks.keys().map(|&k| (k, ChunkMeshCache::new())).collect();
         let mut camera = Camera::new(16.0 / 9.0);
         player.sync_camera(&mut camera);
-        let gui = GuiState::build_pause_menu(1280.0, 720.0, camera.fov_degrees);
+        let gui = GuiState::build_pause_menu(1280.0, 720.0, camera.fov_degrees, &info_hud);
+
 
         Self {
             window: None,
@@ -64,6 +70,7 @@ impl App {
             mesh_caches,
             gui,
             keybinds: Keybinds::default(),
+            info_hud,
             inventory: Inventory::new(),
             player,
             camera,
@@ -99,14 +106,18 @@ impl App {
         self.last_time = Instant::now();
         self.tick_accumulator = 0.0;
         self.pressed_keys.clear();
+        self.info_hud.reset_speed_baseline(self.player.position);
         if let Some(window) = &self.window {
             let size = window.inner_size();
             let w = size.width.max(1) as f32;
             let h = size.height.max(1) as f32;
             self.camera.aspect = w / h;
             if self.screen_mode == ScreenMode::Paused {
-                self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds);
-                self.gui.relayout_with_keybinds(w, h, self.camera.fov_degrees, &self.keybinds);
+                self.gui.open_pause_menu(self.camera.fov_degrees, &self.keybinds, &self.info_hud, &self.player, &self.camera);
+                self.gui.relayout_with_keybinds(w, h, self.camera.fov_degrees, &self.keybinds, &self.info_hud, &self.player, &self.camera);
+            } else {
+                self.gui.active_screens.clear();
+                self.gui.panels_to_render.clear();
             }
             Self::apply_cursor_state(window, self.screen_mode);
             window.request_redraw();
@@ -121,13 +132,20 @@ impl App {
         }
     }
 
+    fn toggle_info_hud(&mut self) {
+        self.info_hud.toggle_hud_visible();
+        if self.screen_mode == ScreenMode::Paused {
+            self.gui.rebuild(self.camera.fov_degrees, &self.keybinds, &self.info_hud, &self.player, &self.camera);
+        }
+    }
+
     fn handle_escape_pressed(&mut self) {
         match self.screen_mode {
             ScreenMode::Playing => self.set_screen_mode(ScreenMode::Paused),
             ScreenMode::Inventory => self.set_screen_mode(ScreenMode::Playing),
             ScreenMode::Paused => {
                 let mut mode = self.screen_mode;
-                self.gui.step_back_one_layer(&mut mode, &mut self.camera, &mut self.keybinds);
+                self.gui.step_back_one_layer(&mut mode, &mut self.camera, &mut self.keybinds, &mut self.info_hud, &self.player);
                 if mode != self.screen_mode {
                     self.set_screen_mode(mode);
                 }
@@ -223,8 +241,14 @@ impl App {
         self.tick_accumulator += frame_dt;
         let mut ran_tick = false;
         while self.tick_accumulator >= TICK_DT {
+            let prev_pos = self.player.position;
             self.keybinds.execute_tick(&self.pressed_keys, &mut self.player, &self.world, TICK_DT);
             self.world.tick_item_entities(self.player.position, TICK_DT, &mut self.inventory);
+            if self.player.position.distance_squared(prev_pos) > 100.0 {
+                self.info_hud.reset_speed_baseline(self.player.position);
+            } else {
+                self.info_hud.record_player_step(self.player.position, TICK_DT);
+            }
             self.tick_accumulator -= TICK_DT;
             ran_tick = true;
         }
@@ -248,12 +272,12 @@ impl App {
         let drop_pos = self.player.position + glam::Vec3::new(0.0, 1.2, 0.0) + forward * 0.65;
         if count == u16::MAX {
             if let Some(stack) = self.inventory.take_cursor_stack() {
-                self.world.spawn_item_entity(stack.kind, stack.count, drop_pos);
+                self.world.spawn_thrown_item_entity(stack.kind, stack.count, drop_pos, forward);
             }
         } else {
             for _ in 0..count {
                 if let Some(one) = self.inventory.take_one_from_cursor() {
-                    self.world.spawn_item_entity(one.kind, one.count, drop_pos);
+                    self.world.spawn_thrown_item_entity(one.kind, one.count, drop_pos, forward);
                 }
             }
         }
@@ -333,7 +357,7 @@ impl ApplicationHandler for App {
                 };
                 match self.screen_mode {
                     ScreenMode::Paused => {
-                        self.gui.on_scroll(scroll_y, self.camera.fov_degrees, &self.keybinds);
+                        self.gui.on_scroll(scroll_y, self.camera.fov_degrees, &self.keybinds, &self.info_hud, &self.player, &self.camera);
                     }
                     ScreenMode::Playing | ScreenMode::Inventory => {
                         self.inventory.scroll_hotbar(scroll_y);
@@ -349,7 +373,7 @@ impl ApplicationHandler for App {
                         renderer.update_camera(&self.camera);
                     }
                 }
-                self.gui.relayout_with_keybinds(physical_size.width.max(1) as f32, physical_size.height.max(1) as f32, self.camera.fov_degrees, &self.keybinds,);
+                self.gui.relayout_with_keybinds(physical_size.width.max(1) as f32, physical_size.height.max(1) as f32, self.camera.fov_degrees, &self.keybinds, &self.info_hud, &self.player, &self.camera,);
                 if self.screen_mode == ScreenMode::Playing && let Some(window) = &self.window {
                     Self::center_cursor(window);
                 }
@@ -362,6 +386,9 @@ impl ApplicationHandler for App {
                     Instant::now(),
                     self.camera.fov_degrees,
                     &self.keybinds,
+                    &self.info_hud,
+                    &self.player,
+                    &self.camera,
                 ) {
                     self.apply_gui_action(action);
                 }
@@ -383,6 +410,8 @@ impl ApplicationHandler for App {
                                     &mut mode,
                                     &mut self.camera,
                                     &mut self.keybinds,
+                                    &mut self.info_hud,
+                                    &self.player,
                                 );
                                 if mode  != self.screen_mode {
                                     self.set_screen_mode(mode);
@@ -466,7 +495,7 @@ impl ApplicationHandler for App {
                             if code != KeyCode::Escape {
                                 self.keybinds.set_key(target_action, code);
                             }
-                            self.gui.set_listening_action(None, self.camera.fov_degrees, &self.keybinds);
+                            self.gui.set_listening_action(None, self.camera.fov_degrees, &self.keybinds, &self.info_hud, &self.player, &self.camera);
                         }
                     }
                     return;
@@ -478,20 +507,24 @@ impl ApplicationHandler for App {
                     }
 
                     let mut toggle_inv = false;
+                    let mut toggle_hud = false;
                     let mut toggle_pause = false;
                     let mut selected_slot = None;
                     if self.keybinds.on_key_pressed(
                         code,
                         || toggle_inv = true,
+                        || toggle_hud = true,
                         || toggle_pause = true,
                         |idx| selected_slot = Some(idx),
                     ) {
                         if toggle_pause {
                             self.handle_escape_pressed();
+                        } else if toggle_hud {
+                            self.toggle_info_hud();
                         } else if toggle_inv && self.screen_mode != ScreenMode::Paused {
                             self.toggle_inventory();
                         } else if let Some(idx) = selected_slot && self.screen_mode != ScreenMode::Paused {
-                            self.inventory.selected_hotbar(idx);
+                            self.inventory.select_hotbar(idx);
                         }
                         return;
                     }
@@ -511,7 +544,7 @@ impl ApplicationHandler for App {
                             _ => None,
                         };
                         if let Some(idx) = hotbar_idx {
-                            self.inventory.selected_hotbar(idx);
+                            self.inventory.select_hotbar(idx);
                             return;
                         }
                     }
@@ -519,10 +552,10 @@ impl ApplicationHandler for App {
 
                 if self.screen_mode == ScreenMode::Paused && self.gui.has_focused_text_field() && state == ElementState::Pressed {
                     if code == KeyCode::Backspace {
-                        self.gui.on_backspace();
+                        self.gui.on_backspace(&mut self.info_hud);
                     } else if let winit::keyboard::Key::Character(s) = logical_key {
                         for ch in s.chars() {
-                            self.gui.on_text_input(ch);
+                            self.gui.on_text_input(ch, &mut self.info_hud);
                         }
                     }
                     return;
@@ -540,14 +573,16 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 self.advance_ticks();
                 let target_block = self.player.raycast_target_block(&self.world, 6.0).map(|(x, y, z)| [x, y, z]);
+                let hud_lines = self.info_hud.formatted_lines(&self.player, &self.world);
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window){
                     match renderer.render(
                         self.screen_mode,
                         &self.camera,
                         &self.world,
                         &self.inventory,
+                        &hud_lines,
                         target_block,
-                        Some(&self.gui.root),
+                        &self.gui.panels_to_render,
                         self.gui.cursor_pos,
                     ) {
                         Ok(_) => {}

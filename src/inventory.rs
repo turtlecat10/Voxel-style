@@ -54,7 +54,7 @@ impl Inventory {
         self.slots[self.hotbar_slot_index(self.selected_hotbar)]
     }
 
-    pub fn selected_hotbar(&mut self, index: usize) {
+    pub fn select_hotbar(&mut self, index: usize) {
         if index < HOTBAR_SLOTS {
             self.selected_hotbar = index;
         }

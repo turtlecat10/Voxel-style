@@ -12,6 +12,7 @@ pub enum KeybindAction {
     MoveRight,
     Jump,
     OpenInventory,
+    OpenInfoHud,
     Hotbar1,
     Hotbar2,
     Hotbar3,
@@ -26,13 +27,14 @@ pub enum KeybindAction {
 }
 
 impl KeybindAction {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::MoveForward,
         Self::MoveBackward,
         Self::MoveLeft,
         Self::MoveRight,
         Self::Jump,
         Self::OpenInventory,
+        Self::OpenInfoHud,
         Self::Hotbar1,
         Self::Hotbar2,
         Self::Hotbar3,
@@ -54,6 +56,7 @@ impl KeybindAction {
             Self::MoveRight => KeyCode::KeyD,
             Self::Jump => KeyCode::Space,
             Self::OpenInventory => KeyCode::KeyE,
+            Self::OpenInfoHud => KeyCode::KeyH,
             Self::Hotbar1 => KeyCode::Digit1,
             Self::Hotbar2 => KeyCode::Digit2,
             Self::Hotbar3 => KeyCode::Digit3,
@@ -76,6 +79,7 @@ impl KeybindAction {
             Self::MoveRight => "MOVE RIGHT",
             Self::Jump => "JUMP",
             Self::OpenInventory => "OPEN INVENTORY",
+            Self::OpenInfoHud => "TOGGLE INFO HUD",
             Self::Hotbar1 => "HOTBAR SLOT 1",
             Self::Hotbar2 => "HOTBAR SLOT 2",
             Self::Hotbar3 => "HOTBAR SLOT 3",
@@ -98,6 +102,7 @@ impl KeybindAction {
             Self::MoveRight => "STRAFE TO THE RIGHT",
             Self::Jump => "JUMP UPWARD WHEN ON GROUND",
             Self::OpenInventory => "TOGGLE THE INVENTORY SCREEN",
+            Self::OpenInfoHud => "TOGGLE THE INFO HUD OVERLAY",
             Self::Hotbar1 => "SELECT HOTBAR SLOT 1",
             Self::Hotbar2 => "SELECT HOTBAR SLOT 2",
             Self::Hotbar3 => "SELECT HOTBAR SLOT 3",
@@ -148,7 +153,7 @@ impl KeybindAction {
             Self::MoveLeft => *move_input -= right,
             Self::MoveRight => *move_input += right,
             Self::Jump => player.try_jump(),
-            Self::OpenInventory | Self::Pause => {
+            Self::OpenInventory | Self::OpenInfoHud | Self::Pause => {
                 let _ = (world, dt);
             }
             _ => { let _ = (world, dt); }
@@ -158,12 +163,17 @@ impl KeybindAction {
     pub fn execute_triggered(
         self, 
         toggle_inventory: &mut impl FnMut(),
+        toggle_info_hud: &mut impl FnMut(),
         toggle_pause: &mut impl FnMut(),
         select_hotbar: &mut impl FnMut(usize),
     ) -> bool {
         match self {
             Self::OpenInventory => {
                 toggle_inventory();
+                true
+            }
+            Self::OpenInfoHud => {
+                toggle_info_hud();
                 true
             }
             Self::Pause => {
@@ -248,11 +258,12 @@ impl Keybinds {
         &self,
         code: KeyCode,
         mut toggle_inventory: impl FnMut(),
+        mut toggle_info_hud: impl FnMut(),
         mut toggle_pause: impl FnMut(),
         mut select_hotbar: impl FnMut(usize),
     ) -> bool {
         for &action in &KeybindAction::ALL {
-            if self.key_for(action) == code && action.execute_triggered(&mut toggle_inventory, &mut toggle_pause, &mut select_hotbar) {
+            if self.key_for(action) == code && action.execute_triggered(&mut toggle_inventory, &mut toggle_info_hud, &mut toggle_pause, &mut select_hotbar) {
                 return true;
             }
         }

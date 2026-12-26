@@ -1,7 +1,9 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::collections::HashMap;
-use crate::Inventory;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use crate::inventory::Inventory;
 use crate::player::PLAYER_HEIGHT;
 
 pub const BLOCK_TEX_SIZE: usize = 16;
@@ -298,15 +300,47 @@ pub struct World {
     pub chunks: HashMap<(i32, i32), Chunk>,
     pub center_chunk: Option<(i32, i32)>,
     pub next_entity_id: u64,
+    rng_state: u64,
 }
 
 impl World {
     pub fn new() -> Self {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(0x9e37_79B9_7F4A_7C15);
+        let seed = hasher.finish().max(1);
         Self {
             chunks: HashMap::new(),
             center_chunk: None,
             next_entity_id: 1,
+            rng_state: seed,
         }
+    }
+
+    fn next_uniform_f32(&mut self) -> f32 {
+        self.rng_state ^= self.rng_state << 13;
+        self.rng_state ^= self.rng_state >> 7;
+        self.rng_state ^= self.rng_state << 17;
+        let bits = ((self.rng_state >> 40) as u32).max(1);
+        (bits as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn next_gaussian_f32(&mut self) -> f32 {
+        let u1 = self.next_uniform_f32().clamp(1e-6, 1.0 - 1e-6);
+        let u2 = self.next_uniform_f32();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+
+    fn gaussian_upward_velocity(&mut self, speed: f32) -> Vec3 {
+        let gx = self.next_gaussian_f32();
+        let gy = self.next_gaussian_f32();
+        let gz = self.next_gaussian_f32();
+        let dir = Vec3::new(gx, gy, gz).normalize_or_zero();
+        let up_y = (dir.y + 0.35).max(0.0);
+        let horiz = Vec3::new(dir.x, 0.0, dir.z);
+        let horiz_norm = if horiz.length_squared() > 1e-6 { horiz.normalize() } else { Vec3::new(1.0, 0.0, 0.0) };
+        let combined = Vec3::new(horiz_norm.x * (1.0 - 0.25 * up_y.min(1.0)), up_y, horiz_norm.z * (1.0 - 0.25 * up_y.min(1.0)));
+        let final_dir = if combined.length_squared() > 1e-6 { combined.normalize() } else { Vec3::Y };
+        Vec3::new(final_dir.x * speed, (final_dir.y * speed).max(0.0), final_dir.z * speed)
     }
 
     pub fn world_pos_to_chunk_coords(pos: Vec3) -> (i32, i32) {
@@ -402,7 +436,8 @@ impl World {
     }
 
     pub fn spawn_item_entity(&mut self, kind: BlockKind, count: u16, world_pos: Vec3) {
-        self.spawn_item_entity_with_velocity(kind, count, world_pos, Vec3::new(0.0, 1.5, 0.0), 0.0);
+        let vel = self.gaussian_upward_velocity(3.2);
+        self.spawn_item_entity_with_velocity(kind, count, world_pos, vel, 0.0);
     }
 
     pub fn spawn_thrown_item_entity(&mut self, kind: BlockKind, count: u16, world_pos: Vec3, throw_dir: Vec3) {
@@ -501,7 +536,7 @@ impl World {
                 ent.position.x += ent.velocity.x * dt;
                 ent.position.z += ent.velocity.z * dt;
                 ent.velocity.x *= (1.0 - 6.0 * dt).max(0.0);
-                ent.position.z *= (1.0 - 6.0 * dt).max(0.0);
+                ent.velocity.z *= (1.0 - 6.0 * dt).max(0.0);
 
                 let dist_to_body = ent.position.distance(pickup_target);
                 let dist_to_feet = ent.position.distance(player_pos);
