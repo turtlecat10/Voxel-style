@@ -10,6 +10,8 @@ Movement
 
 A 3D voxel sandbox built in Rust using wgpu, winit and glam. Featuring procedurally generated chunk-based terrain with first-person player physics with collision snapping, block breaking, and an in-game pause/keybinds menu. Includes an info menu to view more information
 
+Added an inventory and items. Breaking blocks drops items which the player can pick up. Open inventory by pressing E, in the inventory click and move items around, drop items by clicking outside the inventory (left click for entire stack, right click for one at a time).
+
 Pause menu
   - FOV slider
     - change fov between 30-110
