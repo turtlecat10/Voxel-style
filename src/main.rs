@@ -551,7 +551,13 @@ impl ApplicationHandler for App {
                 }
 
                 if self.screen_mode == ScreenMode::Paused && self.gui.has_focused_text_field() && state == ElementState::Pressed {
-                    if code == KeyCode::Backspace {
+                    let ctrl_held = self.pressed_keys.contains(&KeyCode::ControlLeft) || self.pressed_keys.contains(&KeyCode::ControlRight);
+                    if matches!(
+                        code,
+                        KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight
+                    ) {
+                        self.gui.on_text_nav_key(code, ctrl_held);
+                    } else if code == KeyCode::Backspace {
                         self.gui.on_backspace(&mut self.info_hud);
                     } else if let winit::keyboard::Key::Character(s) = logical_key {
                         for ch in s.chars() {

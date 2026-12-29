@@ -659,6 +659,22 @@ impl Renderer {
         } else {
             Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out, clip);
         }
+
+        if tf.focused {
+            let blink_on = ((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2) == 0;
+            if blink_on {
+                let pixel_w = scale.round().max(1.0);
+                let advance = 6.0 * pixel_w;
+                let caret_char = tf.cursor_pos.min(tf.text.chars().count());
+                let caret_x = inner.x.round() + caret_char as f32 * advance;
+                let caret_w = (2.0 * (scale * 0.5).max(0.75)).max(1.5);
+                let caret_h = 7.0 * pixel_w + 2.0;
+                let caret_y = ty.round() - 1.0;
+                if caret_x >= inner.x && caret_x <= inner.x + inner.w {
+                    Self::push_clipped_rect(out, caret_x, caret_y, caret_w, caret_h, [0.95, 0.98, 1.0, 0.95], clip);
+                }
+            }
+        }
     }
 
     fn push_button_quads(btn: &GuiButton, cursor: [f32; 2], out: &mut Vec<GuiQuadInstance>, clip: Option<Rect>) {

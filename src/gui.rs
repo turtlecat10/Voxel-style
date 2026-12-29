@@ -9,8 +9,8 @@ use crate::player::Player;
 const HOVER_DESCRIPTION_DELAY: Duration = Duration::from_secs(1);
 const BASE_KEYBIND_ROW_H: f32 = 42.0;
 const BASE_KEYBIND_ROW_GAP: f32 = 8.0;
-const BASE_INFO_ROW_H: f32 = 86.0;
-const BASE_INFO_ROW_GAP: f32 = 8.0;
+const BASE_INFO_ROW_H: f32 = 40.0;
+const BASE_INFO_ROW_GAP: f32 = 6.0;
 const BASE_GUI_WIDTH: f32 = 1280.0;
 const BASE_GUI_HEIGHT: f32 = 720.0;
 
@@ -63,8 +63,103 @@ pub enum GuiVarRef {
     CameraFov,
     KeybindActionRef(KeybindAction),
     InfoLineRef(InfoLineKind),
+    InfoLineIndex(InfoLineKind),
     InfoLabel(InfoLineKind),
     InfoFormat(InfoLineKind),
+}
+
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ElementWidth {
+    Fraction(f32),
+    Ratio(u32, u32),
+    Fixed(f32),
+}
+
+impl ElementWidth {
+    pub const fn frac(num: u32, den: u32) -> Self {
+        Self::Ratio(num, den)
+    }
+
+    pub fn resolve(self, container_w: f32, scale: f32) -> f32 {
+        match self {
+            Self::Fraction(f) => (container_w * f).max(0.0),
+            Self::Ratio(num, den) => {
+                if den == 0 {
+                    0.0
+                } else {
+                    (container_w * (num as f32 / den as f32)).max(0.0)
+                }
+            }
+            Self::Fixed(px) => (px * scale).max(0.0),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ListElementKind {
+    Label,
+    Button,
+    TextField,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementListEntry {
+    pub kind: ListElementKind,
+    pub width: ElementWidth,
+    pub connected: bool,
+    pub vars: Vec<GuiVarRef>,
+}
+
+impl ElementListEntry {
+    pub fn new(kind: ListElementKind, width: ElementWidth, connected: bool, vars: impl IntoIterator<Item = GuiVarRef>) -> Self {
+        let collected: Vec<GuiVarRef> = vars.into_iter().filter(|v| *v != GuiVarRef::None).collect();
+        Self {
+            kind,
+            width,
+            connected: connected|| !collected.is_empty(),
+            vars: collected,
+        }
+    }
+
+    pub fn label(width: ElementWidth, connected: bool, vars: impl IntoIterator<Item = GuiVarRef>) -> Self {
+        Self::new(ListElementKind::Label, width, connected, vars)
+    }
+    pub fn button(width: ElementWidth, connected: bool, vars: impl IntoIterator<Item = GuiVarRef>) -> Self {
+        Self::new(ListElementKind::Button, width, connected, vars)
+    }
+    pub fn text_field(width: ElementWidth, connected: bool, vars: impl IntoIterator<Item = GuiVarRef>) -> Self {
+        Self::new(ListElementKind::TextField, width, connected, vars)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ElementListLayout {
+    pub entries: Vec<ElementListEntry>,
+    pub gap: f32,
+}
+
+impl ElementListLayout {
+    pub fn new(entries: Vec<ElementListEntry>, gap: f32) -> Self {
+        Self { entries, gap }
+    }
+
+    pub fn compute_rects(&self, row_rect: Rect, scale: f32) -> Vec<Rect> {
+        let count = self.entries.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let total_gap = self.gap * (count.saturating_sub(1) as f32);
+        let usable_w = (row_rect.w - total_gap).max(0.0);
+        let mut rects = Vec::with_capacity(count);
+        let mut cursor_x = row_rect.x;
+        for entry in &self.entries {
+            let w = entry.width.resolve(usable_w, scale);
+            rects.push(Rect::new(cursor_x, row_rect.y, w, row_rect.h));
+            cursor_x += w + self.gap;
+        }
+        rects
+    }
 }
 
 #[derive(Debug)]
@@ -109,9 +204,15 @@ impl<'a> GuiVarContext<'a> {
             GuiVarRef::CameraFov => Some(format!("{:.0}", self.camera.fov_degrees)),
             GuiVarRef::KeybindActionRef(action) => Some(action.label().to_string()),
             GuiVarRef::InfoLineRef(kind) => Some(format!("{:?}", kind).to_ascii_uppercase()),
+            GuiVarRef::InfoLineIndex(kind) => Some(self.info_hud.line(kind).line_index.to_string()),
             GuiVarRef::InfoLabel(kind) => Some(self.info_hud.line(kind).label.clone()),
             GuiVarRef::InfoFormat(kind) => Some(self.info_hud.line(kind).format.clone()),
         }
+    }
+
+    pub fn resolve_vars(&self, vars: &[GuiVarRef], sep: &str) -> String {
+        vars.iter().filter_map(|&v| self.resolve_var(v))
+            .collect::<Vec<_>>().join(sep)
     }
 }
 
@@ -192,6 +293,19 @@ impl Rect {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
+
+    pub fn inset(self, pad_x: f32, pad_y: f32) -> Self {
+        Self {
+            x: self.x + pad_x,
+            y: self.y + pad_y,
+            w: (self.w - pad_x * 2.0).max(0.0),
+            h: (self.h - pad_y * 2.0).max(0.0),
+        }
+    }
+    
+    pub fn t_y(self, y: f32, h: f32) -> Self {
+        Self { y, h, ..self }
+    }
 }
 pub struct GuiContext<'a> {
     pub screen_mode: &'a mut ScreenMode,
@@ -213,6 +327,8 @@ pub struct GuiButton {
     pub rect: Rect,
     pub label: String,
     pub var_ref: GuiVarRef,
+    pub connected: bool,
+    pub vars: Vec<GuiVarRef>,
     pub text_color: [f32; 4],
     pub color: [f32; 4],
     pub hover_color: [f32; 4],
@@ -228,6 +344,8 @@ impl std::fmt::Debug for GuiButton {
             .field("rect", &self.rect)
             .field("label", &self.label)
             .field("var_ref", &self.var_ref)
+            .field("connected", &self.connected)
+            .field("vars", &self.vars)
             .field("rebind_action", &self.rebind_action)
             .field("line_kind", &self.line_kind)
             .finish()
@@ -240,6 +358,8 @@ impl GuiButton {
             rect,
             label: label.into(),
             var_ref: GuiVarRef::None,
+            connected: false,
+            vars: Vec::new(),
             text_color: [0.96, 0.96, 0.98, 1.0],
             color: [0.26, 0.26, 0.30, 1.0],
             hover_color: [0.38, 0.38, 0.44, 1.0],
@@ -250,11 +370,50 @@ impl GuiButton {
         }
     }
 
+    pub fn quick(rect: Rect, label: impl Into<String>, scale: f32, update: GuiUpdateFn) -> Self {
+        Self::new(rect ,label, scale, update)
+    }
+
     pub fn with_var(mut self, var_ref: GuiVarRef, vars: &GuiVarContext<'_>) -> Self {
         self.var_ref = var_ref;
+        if var_ref != GuiVarRef::None {
+            self.connected = true;
+            if !self.vars.contains(&var_ref) {
+                self.vars.push(var_ref);
+            }
+        }
         if let Some(val) = vars.resolve_var(var_ref) {
             self.label = val;
         }
+        self
+    }
+
+    pub fn with_vars(mut self, connected:bool, var_list: impl IntoIterator<Item = GuiVarRef>, vars: &GuiVarContext<'_>) -> Self {
+        self.vars = var_list.into_iter().filter(|v| *v != GuiVarRef::None).collect();
+        self.connected = connected || !self.vars.is_empty();
+        if let Some(&first) = self.vars.first() {
+            self.var_ref = first;
+            let joined = vars.resolve_vars(&self.vars, " / ");
+            if !joined.is_empty() {
+                self.label = joined;
+            }
+        }
+        self
+    }
+
+    pub fn colors(mut self, color: [f32; 4], hover_color: [f32; 4]) -> Self {
+        self.color = color;
+        self.hover_color = hover_color;
+        self
+    }
+
+    pub fn for_action(mut self, action: KeybindAction) -> Self {
+        self.rebind_action = Some(action);
+        self
+    }
+
+    pub fn for_info_line(mut self, kind: InfoLineKind) -> Self {
+        self.line_kind = Some(kind);
         self
     }
 }
@@ -398,6 +557,25 @@ pub struct GuiSlider {
 }
 
 impl GuiSlider {
+    pub fn new(label: impl Into<String>, track: Rect, min: f32, max: f32, value: f32, scale: f32) -> Self {
+        Self {
+            label: label.into(),
+            label_color: [0.96, 0.96, 0.98, 1.0],
+            value_color: [0.80, 0.90, 1.0, 1.0],
+            show_value: true,
+            show_min_max: true,
+            decimals: 0,
+            track,
+            min,
+            max,
+            value: value.clamp(min, max),
+            scale,
+            track_color: [0.28, 0.28, 0.32, 1.0],
+            fill_color: [0.25, 0.68, 0.35, 1.0],
+            knob_color: [0.95, 0.95, 0.95, 1.0],
+            dragging: false,
+        }
+    }
     pub fn normalized(&self) -> f32 {
         if (self.max - self.min).abs() < f32::EPSILON {
             0.0
@@ -424,6 +602,7 @@ impl GuiSlider {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TextFieldTarget {
     None,
+    InfoLineIndex(InfoLineKind),
     InfoLabel(InfoLineKind),
     InfoFormat(InfoLineKind),
 }
@@ -440,9 +619,12 @@ pub struct GuiTextField {
     pub placeholder_color: [f32; 4],
     pub text_scale: f32,
     pub focused: bool,
+    pub cursor_pos: usize,
     pub max_len: Option<usize>,
     pub target: TextFieldTarget,
     pub var_ref: GuiVarRef,
+    pub connected: bool,
+    pub vars: Vec<GuiVarRef>,
 }
 
 impl GuiTextField {
@@ -459,15 +641,110 @@ impl GuiTextField {
             placeholder_color: [0.58, 0.58, 0.64, 1.0],
             text_scale,
             focused: false,
+            cursor_pos: 0,
             max_len: None,
             target: TextFieldTarget::None,
             var_ref: GuiVarRef::None,
+            connected: false,
+            vars: Vec::new(),
         }
+    }
+
+    pub fn with_max_len(mut self, max_len: usize) -> Self {
+        self.max_len = Some(max_len);
+        self
+    }
+
+    fn char_count(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn clamp_cursor(&mut self) {
+        self.cursor_pos = self.cursor_pos.min(self.char_count());
+    }
+
+    fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+        s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        self.cursor_pos = 0;
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        self.cursor_pos = self.char_count();
+    }
+
+    pub fn move_cursor_left(&mut self) {
+        self.clamp_cursor();
+        self.cursor_pos = (self.cursor_pos + 1).min(self.char_count());
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        self.clamp_cursor();
+        self.cursor_pos = (self.cursor_pos - 1).max(0);
+    }
+
+    pub fn move_cursor_word_left(&mut self) {
+        self.clamp_cursor();
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut idx = self.cursor_pos;
+        while idx > 0 && chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        while idx > 0 && !chars[idx - 1].is_whitespace() {
+            idx -= 1;
+        }
+        self.cursor_pos = idx;
+    }
+
+    pub fn move_cursor_word_right(&mut self) {
+        self.clamp_cursor();
+        let chars: Vec<char> = self.text.chars().collect();
+        let len = chars.len();
+        let mut idx = self.cursor_pos;
+        while idx < len && chars[idx].is_whitespace() {
+            idx += 1;
+        }
+        while idx < len && !chars[idx].is_whitespace() {
+            idx += 1
+        }
+        self.cursor_pos = idx;
+    }
+
+    pub fn set_cursor_from_click(&mut self, click_x: f32) {
+        let scale = self.text_scale.max(1.0);
+        let pad_x = 8.0 * (scale * 0.5).max(0.5);
+        let inner_x = self.rect.x + pad_x;
+        let pixel_w = scale.round().max(1.0);
+        let advance = 6.0 * pixel_w;
+        let rel_x = (click_x - inner_x).max(0.0);
+        let approx_idx = ((rel_x + advance * 0.5) / advance).floor() as usize;
+        self.cursor_pos = approx_idx.min(self.char_count());
+    }
+
+    pub fn connect_vars(&mut self, connected: bool, var_list: impl IntoIterator<Item = GuiVarRef>, info_hud: &mut InfoHudConfig) -> &mut Self {
+        self.vars = var_list.into_iter().filter(|v| * v != GuiVarRef::None).collect();
+        self.connected = connected || !self.vars.is_empty();
+        if let Some(&first) = self.vars.first() {
+            self.bind_var(first, info_hud);
+        }
+        self
     }
 
     pub fn bind_var(&mut self, var_ref: GuiVarRef, info_hud: &mut InfoHudConfig) -> &mut Self{
         self.var_ref = var_ref;
+        if var_ref != GuiVarRef::None {
+            self.connected = true;
+            if !self.vars.contains(&var_ref) {
+                self.vars.push(var_ref);
+            }
+        }
         match var_ref {
+            GuiVarRef::InfoLineIndex(kind) => {
+                self.target = TextFieldTarget::InfoLineIndex(kind);
+                self.text = info_hud.line(kind).line_index.to_string();
+            }
             GuiVarRef::InfoLabel(kind) => {
                 self.target = TextFieldTarget::InfoLabel(kind);
                 self.text = info_hud.line(kind).label.clone();
@@ -478,6 +755,7 @@ impl GuiTextField {
             }
             _ => {}
         }
+        self.cursor_pos = self.char_count();
         let binding = GuiVarBinding::with_text_ref(var_ref, &mut self.text);
         let _ = binding;
         self
@@ -490,9 +768,19 @@ impl GuiTextField {
             *dst = text;
         }
         match binding.var_ref {
+            GuiVarRef::InfoLineIndex(kind) => {
+                if let Ok(parsed) = self.text.trim().parse::<usize>() {
+                    info_hud.line_mut(kind).line_index = parsed.min(32);
+                }
+            }
             GuiVarRef::InfoLabel(kind) => info_hud.line_mut(kind).label = self.text.clone(),
             GuiVarRef::InfoFormat(kind) => info_hud.line_mut(kind).format = self.text.clone(),
             _ => match self.target {
+                TextFieldTarget::InfoLineIndex(kind) => {
+                    if let Ok(parsed) = self.text.trim().parse::<usize>() {
+                        info_hud.line_mut(kind).line_index = parsed.min(32);
+                    }
+                }
                 TextFieldTarget::InfoLabel(kind) => info_hud.line_mut(kind).label = self.text.clone(),
                 TextFieldTarget::InfoFormat(kind) => info_hud.line_mut(kind).format = self.text.clone(),
                 TextFieldTarget::None => {} 
@@ -501,12 +789,22 @@ impl GuiTextField {
     }
 
     pub fn push_char(&mut self, ch: char) {
+        self.clamp_cursor();
         if !ch.is_control() && self.max_len.is_none_or(|m| self.text.chars().count() < m) {
-            self.text.push(ch);
+            let byte_idx = Self::char_to_byte_idx(&self.text, self.cursor_pos);
+            self.text.insert(byte_idx, ch);
+            self.cursor_pos += 1;
         }
     }
 
     pub fn pop_char(&mut self) {
+        self.clamp_cursor();
+        if self.cursor_pos > 0 {
+            let start = Self::char_to_byte_idx(&self.text, self.cursor_pos - 1);
+            let end = Self::char_to_byte_idx(&self.text, self.cursor_pos);
+            self.text.replace_range(start..end, "");
+            self.cursor_pos -= 1;
+        }
         self.text.pop();
     }
 }
@@ -516,6 +814,8 @@ pub struct GuiLabel {
     pub rect: Rect,
     pub text: String,
     pub var_ref: GuiVarRef,
+    pub connected: bool,
+    pub vars: Vec<GuiVarRef>,
     pub color: [f32; 4],
     pub scale: f32,
     pub centered: bool,
@@ -527,6 +827,8 @@ impl GuiLabel {
             rect,
             text: text.into(),
             var_ref: GuiVarRef::None,
+            connected: false,
+            vars: Vec::new(),
             color,
             scale,
             centered,
@@ -535,11 +837,34 @@ impl GuiLabel {
 
     pub fn with_var(mut self, var_ref: GuiVarRef, vars: &GuiVarContext<'_>) -> Self {
         self.var_ref = var_ref;
+        if var_ref != GuiVarRef::None {
+            self.connected = true;
+            if !self.vars.contains(&var_ref) {
+                self.vars.push(var_ref);
+            }
+        }
         if let Some(val) = vars.resolve_var(var_ref) {
             if self.text.is_empty() {
                 self.text = val;
             } else {
                 self.text = format!("{}: {val}", self.text);
+            }
+        }
+        self
+    }
+
+    pub fn with_vars(mut self, connected: bool, var_list: impl IntoIterator<Item = GuiVarRef>, vars: &GuiVarContext<'_>) -> Self {
+        self.vars = var_list.into_iter().filter(|v| *v != GuiVarRef::None).collect();
+        self.connected = connected || !self.vars.is_empty();
+        if let Some(&first) = self.vars.first() {
+            self.var_ref = first;
+        }
+        let joined = vars.resolve_vars(&self.vars, " / ");
+        if !joined.is_empty() {
+            if self.text.is_empty() {
+                self.text = joined;
+            } else {
+                self.text = format!("{}: {joined}", self.text);
             }
         }
         self
@@ -551,6 +876,7 @@ pub struct ScrollAreaItem {
     pub rect: Rect,
     pub bg_color: [f32; 4],
     pub vars: Vec<GuiVarRef>,
+    pub elements: Vec<ElementListEntry>,
     pub action: Option<KeybindAction>,
     pub line_kind: Option<InfoLineKind>,
     pub labels: Vec<GuiLabel>,
@@ -564,12 +890,46 @@ impl ScrollAreaItem {
             rect,
             bg_color,
             vars: Vec::new(),
+            elements: Vec::new(),
             action: None,
             line_kind: None,
             labels: Vec::new(),
             buttons: Vec::new(),
             text_fields: Vec::new(),
         }
+    }
+
+    pub fn from_element_list(
+        rect: Rect,
+        bg_color: [f32; 4],
+        scale: f32,
+        gap: f32,
+        entries: Vec<ElementListEntry>,
+    ) -> (Self, Vec<Rect>) {
+        let mut all_vars = Vec::new();
+        for entry in &entries {
+            if entry.connected {
+                for &v in &entry.vars {
+                    if v != GuiVarRef::None && !all_vars.contains(&v) {
+                        all_vars.push(v);
+                    }
+                }
+            }
+        }
+        let layout = ElementListLayout::new(entries.clone(), gap);
+        let rects = layout.compute_rects(rect, scale);
+        let item = Self {
+            rect,
+            bg_color,
+            vars: all_vars,
+            elements: entries,
+            action: None,
+            line_kind: None,
+            labels: Vec::new(),
+            buttons: Vec::new(),
+            text_fields: Vec::new(),
+        };
+        (item, rects)
     }
 }
 
@@ -597,6 +957,48 @@ pub enum GuiElement {
 }
 
 impl GuiElement {
+
+    pub fn panel(rect: Rect, color: [f32; 4], children: Vec<GuiElement>) -> Self {
+        Self::Panel { rect, color, children }
+    }
+
+    pub fn scroll_area(
+        rect: Rect,
+        color: [f32; 4],
+        scroll_y: f32,
+        element_size: f32,
+        gap: f32,
+        items: Vec<ScrollAreaItem>,
+        scale: f32,
+    ) -> Self {
+        Self::ScrollArea {
+            rect,
+            color,
+            scroll_y,
+            element_size,
+            gap,
+            items,
+            scale,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn label(lbl: GuiLabel) -> Self {
+        Self::Label(lbl)
+    }
+
+    pub fn button(btn: GuiButton) -> Self {
+        Self::Button(btn)
+    }
+
+    pub fn text_field(tf: GuiTextField) -> Self {
+        Self::TextField(tf)
+    }
+
+    pub fn slider(slider: GuiSlider) -> Self {
+        Self::Slider(slider)
+    }
+
     pub fn scroll_content_height(&self) -> f32 {
         match self {
             GuiElement::ScrollArea { element_size, gap, items, children, .. } => {
@@ -802,12 +1204,13 @@ impl GuiState {
     }
 
     fn info_hud_list_viewport(&self) -> Rect {
-        let s = self.gui_scale();
-        let panel_w = 760.0 * s;
-        let panel_h = 460.0 * s;
-        let panel_x = (self.screen_size[0] - panel_w) * 0.5;
-        let panel_y = (self.screen_size[1] - panel_h) * 0.5;
-        Rect::new(panel_x + 14.0 * s, panel_y + 84.0 * s, (panel_w - 28.0 * s).max(120.0), (panel_h - 138.0 * s).max(80.0))
+        let w = self.screen_size[0].max(1.0);
+        let h = self.screen_size[1].max(1.0);
+        let s = compute_gui_scale(w, h);
+        let pad_x = 12.0 * s;
+        let top_y = 76.0 * s;
+        let bot_h = 48.0 * s;
+        Rect::new(pad_x, top_y, (w - pad_x * 2.0).max(120.0), (h - top_y - bot_h).max(80.0))
     }
 
     fn find_scroll_area_mut<'a>(el: &'a mut GuiElement, target_rect: Rect) -> Option<&'a mut GuiElement> {
@@ -1006,15 +1409,15 @@ impl GuiState {
         let keybinds_y = panel_y + 154.0 * s;
         let info_hud_y = panel_y + 204.0 * s;
 
-        GuiElement::Panel {
-            rect: Rect::new(0.0, 0.0, width, height),
-            color: [0.0, 0.0, 0.0, 0.55],
-            children: vec![
-                GuiElement::Panel {
-                    rect:Rect::new(panel_x, panel_y, panel_w, panel_h),
-                    color: [0.14, 0.14, 0.16, 0.90],
-                    children: vec![
-                        GuiElement::Label(
+        GuiElement::panel(
+            Rect::new(0.0, 0.0, width, height),
+            [0.0, 0.0, 0.0, 0.55],
+            vec![
+                GuiElement::panel(
+                    Rect::new(panel_x, panel_y, panel_w, panel_h),
+                    [0.14, 0.14, 0.16, 0.90],
+                    vec![
+                        GuiElement::label(
                             GuiLabel::new(
                                 Rect::new(panel_x + 12.0 * s, panel_y + 8.0 * s, panel_w - 24.0 * s, 18.0 * s),
                                 "SPD",
@@ -1023,51 +1426,30 @@ impl GuiState {
                                 true,
                             ).with_var(GuiVarRef::PlayerSpeed, vars),
                         ),
-                        GuiElement::Slider(GuiSlider {
-                            label: "FOV".to_string(),
-                            label_color: [0.96, 0.96, 0.98, 1.0],
-                            value_color: [0.80, 0.90, 1.0, 1.0],
-                            show_value: true,
-                            show_min_max: true,
-                            decimals: 0,
-                            track: Rect::new(slider_x, slider_y, slider_w, slider_h),
-                            min: 40.0,
-                            max: 110.0,
-                            value: current_fov.clamp(40.0, 110.0),
-                            scale: s,
-                            track_color: [0.28, 0.28, 0.32, 1.0],
-                            fill_color: [0.25, 0.68, 0.35, 1.0],
-                            knob_color: [0.95, 0.95, 0.95, 1.0],
-                            dragging: false,
-                        }),
-                        GuiElement::Button(button!(
-                            Rect::new(btn_x, resume_y, btn_w, btn_h),
-                            label => "RESUME",
-                            update => resume_game,
-                            scale => 2.0 * s,
-                            color => [0.26, 0.26, 0.30, 1.0],
-                            hover => [0.38, 0.38, 0.44, 1.0]
+                        GuiElement::slider(GuiSlider::new(
+                            "FOV",
+                            Rect::new(slider_x, slider_y, slider_w, slider_h),
+                            40.0,
+                            110.0,
+                            current_fov,
+                            s,
                         )),
-                        GuiElement::Button(button!(
-                            Rect::new(btn_x, keybinds_y, btn_w, btn_h),
-                            label => "KEYBINDS",
-                            update => open_keybinds_gui,
-                            scale => 2.0 * s,
-                            color => [0.24, 0.30, 0.38, 1.0],
-                            hover => [0.34, 0.42, 0.52, 1.0]
-                        )),
-                        GuiElement::Button(button!(
-                            Rect::new(btn_x, info_hud_y, btn_w, btn_h),
-                            label => "INFO HUD",
-                            update => open_info_hud_gui,
-                            scale => 2.0 * s,
-                            color => [0.24, 0.36, 0.34, 1.0],
-                            hover => [0.34, 0.48, 0.46, 1.0]
-                        )),
+                        GuiElement::button(
+                            GuiButton::quick(Rect::new(btn_x, resume_y, btn_w, btn_h), "RESUME", 2.0 * s, resume_game)
+                                .colors([0.26, 0.26, 0.30, 1.0], [0.38, 0.38, 0.44, 1.0]),
+                        ),
+                        GuiElement::button(
+                            GuiButton::quick(Rect::new(btn_x, keybinds_y, btn_w, btn_h), "KEYBINDS", 2.0 * s, open_keybinds_gui)
+                                .colors([0.24, 0.30, 0.38, 1.0], [0.34, 0.42, 0.52, 1.0]),
+                        ),
+                        GuiElement::button( 
+                            GuiButton::quick(Rect::new(btn_x, info_hud_y, btn_w, btn_h), "INFO HUD", 2.0 * s, open_info_hud_gui)
+                                .colors([0.24, 0.36, 0.34, 1.0], [0.34, 0.48, 0.46, 1.0]),
+                        ),
                     ],
-                },
+                ),
             ],
-        }
+        )
     }
 
     fn make_info_hud_root(
@@ -1077,179 +1459,175 @@ impl GuiState {
         scroll_y: f32,
         vars: &GuiVarContext<'_>,
     ) -> GuiElement {
+        let _ = vars;
         let s = compute_gui_scale(width, height);
-        let panel_w = (760.0 * s).min((width - 24.0).max(240.0));
-        let panel_h = (460.0 * s).min((height - 24.0).max(220.0));
-        let panel_x = ((width - panel_w) * 0.5).round();
-        let panel_y = ((height - panel_h) * 0.5).round();
+        let panel_w = width.max(240.0);
+        let panel_h = height.max(220.0);
+        let panel_x = 0.0;
+        let panel_y = 0.0;
         let row_h = BASE_INFO_ROW_H * s;
         let row_gap = BASE_INFO_ROW_GAP * s;
         let mut mutable_hud = info_hud.clone();
 
         let mut children = Vec::new();
-        children.push(GuiElement::Label(
+        children.push(GuiElement::label(
             GuiLabel::new(
-                Rect::new(panel_x, panel_y + 12.0 * s, panel_w * 0.5, 24.0 * s),
+                Rect::new(panel_x + 14.0 * s, panel_y + 12.0 * s, panel_w * 0.4, 24.0 * s),
                 "INFO HUD",
                 [0.98, 0.98, 1.0, 1.0],
                 1.8 * s,
                 false,
             ),
         ));
-        children.push(GuiElement::Label(
-            GuiLabel::new(
-                Rect::new(panel_x + panel_w * 0.5, panel_y + 12.0 * s, panel_w * 0.5 - 12.0 * s, 24.0 * s),
-                "SPD X/Y",
-                [0.80, 0.92, 1.0, 1.0],
-                1.3 * s,
-                false,
-            ).with_var(GuiVarRef::PlayerSpeedX, vars).with_var(GuiVarRef::PlayerSpeedY, vars),
-        ));
 
         let toggle_w = (220.0 * s).min((panel_w - 36.0 * s).max(100.0));
         let toggle_h = 28.0 * s;
         let toggle_label = if info_hud.hud_visible { "HUD: VISIBLE" } else { "HUD: HIDDEN" };
-        children.push(GuiElement::Button(button!(
-            Rect::new(panel_x + (panel_w - toggle_w) * 0.5, panel_y + 42.0 * s, toggle_w, toggle_h),
-            label => toggle_label,
-            update => toggle_info_hud_visible,
-            scale => 1.6 * s,
-            color => if info_hud.hud_visible { [0.22, 0.42, 0.28, 1.0] } else { [0.42, 0.24, 0.24, 1.0] },
-            hover => if info_hud.hud_visible { [0.30, 0.54, 0.36, 1.0] } else { [0.55, 0.30, 0.30, 1.0] }
-        )));
+        children.push(GuiElement::button(
+            GuiButton::quick(
+                Rect::new(panel_x + (panel_w - toggle_w) * 0.5, panel_y + 42.0 * s, toggle_w, toggle_h),
+                toggle_label,
+                1.6 * s,
+                toggle_info_hud_visible,
+            ).colors(
+                if info_hud.hud_visible { [0.22, 0.42, 0.28, 1.0] } else { [0.42, 0.24, 0.24, 1.0] },
+                if info_hud.hud_visible { [0.30, 0.54, 0.36, 1.0] } else { [0.55, 0.30, 0.30, 1.0] },
+            ),
+        ));
 
         let list_rect = Rect::new(
-            panel_x + 14.0 * s,
-            panel_y + 84.0 *s,
+            panel_x + 12.0 * s,
+            panel_y + 46.0 *s,
             (panel_w - 28.0 * s).max(120.0),
             (panel_h - 138.0 * s).max(80.0),
         );
         let mut items = Vec::new();
 
-        for (i, kind) in InfoLineKind::ALL.iter().copied().enumerate() {
+        let mut ordered_kinds: Vec<(usize, usize, InfoLineKind)> = InfoLineKind::ALL.iter().copied()
+            .enumerate().map(|(orig_idx, kind)| (info_hud.line(kind).line_index, orig_idx, kind))
+            .collect();
+        ordered_kinds.sort_by_key(|&(line_idx, orig_idx, _)| (line_idx, orig_idx));
+
+        let mut same_index_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for &(line_idx, _, _) in &ordered_kinds {
+            *same_index_counts.entry(line_idx).or_insert(0) += 1;
+        }
+        let mut same_index_seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+
+        for (i, &(line_idx, _, kind)) in ordered_kinds.iter().enumerate() {
             let cfg = info_hud.line(kind);
             let ry = list_rect.y + i as f32 * (row_h + row_gap) - scroll_y;
             let rx = list_rect.x + 8.0 * s;
             let rw = (list_rect.w - 24.0 * s).max(120.0);
+            let row_rect = Rect::new(rx, ry, rw, row_h);
 
-            let mut item = ScrollAreaItem::new(Rect::new(rx, ry, rw, row_h), [0.16, 0.17, 0.21, 0.92]);
+            let total_in_group = same_index_counts.get(&line_idx).copied().unwrap_or(1);
+            let seen_in_group = {
+                let c = same_index_seen.entry(line_idx).or_insert(0);
+                *c += 1;
+                *c
+            };
+            let num_badge = if total_in_group > 1 {
+                format!("{}.{}", line_idx, seen_in_group)
+            } else {
+                format!("{}", line_idx)
+            };
+
+            let entries = vec![
+                ElementListEntry::label(ElementWidth::frac(1, 10), false, []),
+                ElementListEntry::label(ElementWidth::frac(2, 10), false, []),
+                ElementListEntry::button(ElementWidth::frac(1, 10), false, []),
+                ElementListEntry::text_field(ElementWidth::frac(1, 10), true, [GuiVarRef::InfoLineIndex(kind)]),
+                ElementListEntry::button(ElementWidth::frac(1, 12), false, []),
+                ElementListEntry::text_field(ElementWidth::frac(4, 10), true, [GuiVarRef::InfoFormat(kind)]),
+            ];
+
+            let (mut item, rects) = ScrollAreaItem::from_element_list(
+                row_rect,
+                [0.16, 0.17, 0.21, 0.92],
+                s,
+                8.0 * s,
+                entries,
+            );
             item.line_kind = Some(kind);
             item.vars = vec![
                 GuiVarRef::InfoLineRef(kind),
+                GuiVarRef::InfoLineIndex(kind),
                 GuiVarRef::InfoLabel(kind),
                 GuiVarRef::InfoFormat(kind),
             ];
 
             item.labels.push(GuiLabel::new(
-                Rect::new(rx + 10.0 * s, ry + 6.0 * s, 180.0 * s, 24.0 * s),
-                String::new(),
-                cfg.color,
-                1.5 * s,
-                false,
-            ).with_var(GuiVarRef::InfoLineRef(kind), vars));
-
-            let mut en_btn = button!(
-                Rect::new(rx + 195.0 * s, ry + 6.0 * s, 88.0 * s, 26.0 * s),
-                label => if cfg.enabled { "ON" } else { "OFF" },
-                update => toggle_info_line_enabled,
-                scale => 1.5 * s,
-                color => if cfg.enabled { [0.22, 0.42, 0.28, 1.0] } else { [0.42, 0.24, 0.24, 1.0] },
-                hover => if cfg.enabled { [0.30, 0.54, 0.36, 1.0] } else { [0.55, 0.30, 0.30, 1.0] }
-            );
-            en_btn.line_kind = Some(kind);
-            item.buttons.push(en_btn);
-
-            let mut dec_btn = button!(
-                Rect::new(rx + 292.0 * s, ry + 6.0 * s, 32.0 * s, 26.0 * s),
-                label => "-",
-                update => decrement_info_line_index,
-                scale => 1.6 * s,
-                color => [0.26, 0.28, 0.34, 1.0],
-                hover => [0.38, 0.41, 0.48, 1.0]
-            );
-            dec_btn.line_kind = Some(kind);
-            item.buttons.push(dec_btn);
-
-            item.labels.push(GuiLabel::new(
-                Rect::new(rx + 328.0 * s, ry + 6.0 * s, 72.0 * s, 26.0 * s),
-                format!("IDX {}", cfg.line_index),
-                [0.95, 0.96, 0.98, 1.0],
+                rects[0],
+                format!("#{}", num_badge),
+                [0.75, 0.85, 1.0, 1.0],
                 1.4 * s,
-                true,
+                false,
             ));
 
-            let mut inc_btn = button!(
-                Rect::new(rx + 404.0 * s, ry + 6.0 * s, 32.0 * s, 26.0 * s),
-                label => "+",
-                update => increment_info_line_index,
-                scale => 1.6 * s,
-                color => [0.26, 0.28, 0.34, 1.0],
-                hover => [0.38, 0.41, 0.48, 1.0]
-            );
-            inc_btn.line_kind = Some(kind);
-            item.buttons.push(inc_btn);
-            
-            let mut side_btn = button!(
-                Rect::new(rx + 446.0 * s, ry + 6.0 * s, 96.0 * s, 26.0 * s),
-                label => cfg.side.label(),
-                update => toggle_info_line_side,
-                scale => 1.5 * s,
-                color => [0.24, 0.30, 0.38, 1.0],
-                hover => [0.34, 0.42, 0.52, 1.0]
-            );
-            side_btn.line_kind = Some(kind);
-            item.buttons.push(side_btn);
+            item.labels.push(GuiLabel::new(
+                rects[1],
+                cfg.label.clone(),
+                cfg.color,
+                1.45 * s,
+                false,
+            ));
 
-            let mut label_tf = GuiTextField::new(
-                Rect::new(rx + 10.0 * s, ry + 42.0 * s, 210.0 * s, 32.0 * s),
-                "LABEL",
+            item.buttons.push(
+                GuiButton::quick(rects[2], if cfg.enabled { "ON" } else { "OFF" }, 1.5 * s, toggle_info_line_enabled)
+                    .colors(
+                        if cfg.enabled { [0.22, 0.42, 0.28, 1.0] } else { [1.0, 0.06, 0.06, 1.0] },
+                        if cfg.enabled { [0.30, 0.54, 0.36, 1.0] } else { [0.9, 0.10, 0.30, 1.0] },
+                    ).for_info_line(kind),
             );
-            label_tf.max_len = Some(16);
-            label_tf.bind_var(GuiVarRef::InfoLabel(kind), &mut mutable_hud);
-            item.text_fields.push(label_tf);
 
-            let mut fmt_tf = GuiTextField::new(
-                Rect::new(rx + 232.0 * s, ry + 42.0 * s, (rw - 242.0 * s).max(120.0), 32.0 * s),
-                "FORMAT (.2F, ...)",
+            let mut idx_tf = GuiTextField::new(rects[3], num_badge.as_str()).with_max_len(4);
+            idx_tf.bind_var(GuiVarRef::InfoLineIndex(kind), &mut mutable_hud);
+            item.text_fields.push(idx_tf);
+
+            item.buttons.push(
+                GuiButton::quick(rects[4], cfg.side.label(), 1.45 * s, toggle_info_line_side)
+                    .colors([0.26, 0.28, 0.34, 1.0], [0.38, 0.41, 0.48, 1.0])
+                    .for_info_line(kind),
             );
-            fmt_tf.max_len = Some(48);
+
+            let mut fmt_tf = GuiTextField::new(rects[5], "FORMAT (.2f, ...)").with_max_len(48);
             fmt_tf.bind_var(GuiVarRef::InfoFormat(kind), &mut mutable_hud);
             item.text_fields.push(fmt_tf);
 
             items.push(item);
         }
 
-        children.push(GuiElement::ScrollArea {
-            rect: list_rect,
-            color: [0.10, 0.10, 0.12, 0.75],
+        children.push(GuiElement::scroll_area(
+            list_rect,
+            [0.10, 0.10, 0.12, 0.75],
             scroll_y,
-            element_size: row_h,
-            gap: row_gap,
+            row_h,
+            row_gap,
             items,
-            scale: s,
-            children: Vec::new(),
-        });
+            s,
+        ));
 
         let back_w = 180.0 * s;
         let back_h = 36.0 * s;
-        children.push(GuiElement::Button(button!(
-            Rect::new(panel_x + (panel_w - back_w)* 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
-            label => "BACK",
-            update => go_back_gui,
-            scale => 2.0 * s,
-            color => [0.26, 0.26, 0.30, 1.0],
-            hover => [0.38, 0.38, 0.44, 1.0]
-        )));
+        children.push(GuiElement::button(
+            GuiButton::quick(
+                Rect::new(panel_x + (panel_w - back_w)* 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
+                "BACK",
+                2.0 * s,
+                go_back_gui,
+            ).colors([0.26, 0.26, 0.30, 1.0],[0.38, 0.38, 0.44, 1.0]),
+        ));
 
-        GuiElement::Panel {
-            rect: Rect::new(0.0, 0.0, width, height),
-            color: [0.0, 0.0, 0.0, 0.55],
-            children: vec![GuiElement::Panel {
-                rect: Rect::new(panel_x, panel_y, panel_w, panel_h),
-                color: [0.14, 0.14, 0.16, 0.94],
+        GuiElement::panel(
+            Rect::new(0.0, 0.0, width, height),
+            [0.0, 0.0, 0.0, 0.55],
+            vec![GuiElement::panel(
+                Rect::new(panel_x, panel_y, panel_w, panel_h),
+                [0.14, 0.14, 0.16, 0.94],
                 children,
-            }],
-        }
+            )],
+        )
     }
 
     fn make_keybinds_root(
@@ -1272,7 +1650,7 @@ impl GuiState {
         let row_gap = BASE_KEYBIND_ROW_GAP * s;
 
         let mut children = Vec::new();
-        children.push(GuiElement::Label(GuiLabel::new(
+        children.push(GuiElement::label(GuiLabel::new(
             Rect::new(panel_x, panel_y + 14.0 * s, panel_w, 24.0 * s),
             "KEYBINDS",
             [0.98, 0.98, 1.0, 1.0],
@@ -1301,9 +1679,16 @@ impl GuiState {
                 });
             }
 
+
+
             let mut item = ScrollAreaItem::new(Rect::new(list_rect.x, ry, list_rect.w, row_h), [0.0, 0.0, 0.0, 0.0]);
             item.action = Some(action);
             item.vars = vec![GuiVarRef::KeybindActionRef(action)];
+            item.elements = vec![
+                ElementListEntry::label(ElementWidth::Fraction(0.5), true, [GuiVarRef::KeybindActionRef(action)]),
+                ElementListEntry::button(ElementWidth::Fraction(0.32), true, [GuiVarRef::KeybindActionRef(action)]),
+                ElementListEntry::button(ElementWidth::Fraction(0.14), false, []),
+            ];
 
             let is_name_hovered = tooltip_action == Some(action);
             item.labels.push(GuiLabel::new(
@@ -1324,90 +1709,73 @@ impl GuiState {
                 keycode_display_name(keybinds.key_for(action))
             };
 
-            let mut bind_btn = button!(
-                bind_rect,
-                label => bind_text,
-                update => start_rebind_button,
-                scale => 2.0 * s,
-                color => if is_listening {
-                    [0.55, 0.36, 0.12, 1.0]
-                } else {
-                    [0.25, 0.27, 0.32, 1.0]
-                },
-                hover => if is_listening {
-                    [0.65, 0.44, 0.16, 1.0]
-                } else {
-                    [0.36, 0.39, 0.46, 1.0]
-                }
+            item.buttons.push(
+                GuiButton::quick(bind_rect, bind_text, 2.0 * s, start_rebind_button)
+                    .colors(
+                        if is_listening { [0.55, 0.36, 0.12, 1.0] } else { [0.25, 0.27, 0.32, 1.0] },
+                        if is_listening { [0.65, 0.44, 0.16, 1.0] } else { [0.36, 0.39, 0.46, 1.0] },
+                    ).for_action(action),
             );
-            bind_btn.rebind_action = Some(action);
-            item.buttons.push(bind_btn);
 
             if modified {
-                let mut reset_btn = button!(
-                    reset_rect,
-                    label => "RESET",
-                    update => reset_keybind_button,
-                    scale => 2.0 * s,
-                    color => [0.45, 0.22, 0.22, 1.0],
-                    hover => [0.60, 0.28, 0.28, 1.0]
+                item.buttons.push(
+                    GuiButton::quick(reset_rect, "RESET", 2.0 * s, reset_keybind_button)
+                        .colors([0.45, 0.22, 0.22, 1.0], [0.60, 0.28, 0.28, 1.0])
+                        .for_action(action),
                 );
-                reset_btn.rebind_action = Some(action);
-                item.buttons.push(reset_btn);
             }
 
             items.push(item);
         }
 
-        children.push(GuiElement::ScrollArea {
-            rect: list_rect,
-            color: [0.10, 0.10, 0.12, 0.75],
+        children.push(GuiElement::scroll_area(
+            list_rect,
+            [0.10, 0.10, 0.12, 0.75],
             scroll_y,
-            element_size: row_h,
-            gap: row_gap,
+            row_h,
+            row_gap,
             items,
-            scale: s,
-            children: Vec::new(),
-        });
+            s,
+        ));
 
         if let Some(action) = tooltip_action {
             let tip_w = panel_w - 36.0 * s;
             let tip_h = 28.0 * s;
             let tip_x = panel_x + 18.0 * s;
             let tip_y = panel_y + panel_h - 84.0 * s;
-            children.push(GuiElement::Panel {
-                rect: Rect::new(tip_x, tip_y, tip_w, tip_h),
-                color: [0.08, 0.09, 0.12, 0.98],
-                children: vec![GuiElement::Label(GuiLabel::new(
+            children.push(GuiElement::panel(
+                Rect::new(tip_x, tip_y, tip_w, tip_h),
+                [0.08, 0.09, 0.12, 0.98],
+                vec![GuiElement::label(GuiLabel::new(
                     Rect::new(tip_x + 10.0, tip_y, tip_w - 20.0 * s, tip_h),
                     action.description().to_string(),
                     [0.95, 0.96, 0.98, 1.0],
                     1.5 * s,
                     false,
                 ))],
-            });
+            ));
         }
 
         let back_w = 180.0 * s;
         let back_h = 36.0 * s;
-        children.push(GuiElement::Button(button!(
-            Rect::new(panel_x + (panel_w - back_w) * 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
-            label => "BACK",
-            update => go_back_gui,
-            scale => 2.0 * s,
-            color => [0.26, 0.26, 0.30, 1.0],
-            hover => [0.38, 0.38, 0.44, 1.0]
-        )));
+        children.push(GuiElement::Button(
+            GuiButton::quick(
+                Rect::new(panel_x + (panel_w - back_w) * 0.5, panel_y + panel_h - 46.0 * s, back_w, back_h),
+                "BACK",
+                2.0 * s,
+                go_back_gui,
+            ).colors([0.26, 0.26, 0.30, 1.0], [0.38, 0.38, 0.44, 1.0]),
+        ));
 
-        GuiElement::Panel {
-            rect: Rect::new(0.0, 0.0, width, height),
-            color: [0.0, 0.0, 0.0, 0.55],
-            children: vec![GuiElement::Panel {
-                rect: Rect::new(panel_x, panel_y, panel_w, panel_h),
-                color: [0.14, 0.14, 0.16, 0.94],
+        GuiElement::panel(
+            Rect::new(0.0, 0.0, width, height),
+            [0.0, 0.0, 0.0, 0.55],
+            vec![GuiElement::panel(
+                Rect::new(panel_x, panel_y, panel_w, panel_h),
+                [0.14, 0.14, 0.16, 0.94],
                 children,
-            }],
-        }
+        )],
+        )
     }
 
     pub fn relayout_with_keybinds(
@@ -1555,6 +1923,9 @@ impl GuiState {
             }
             GuiElement::TextField(tf) => {
                 tf.focused = tf.rect.contains(x, y);
+                if tf.focused {
+                    tf.set_cursor_from_click(x);
+                }
                 None
             }
             GuiElement::ScrollArea { rect, items, children, .. } => {
@@ -1569,6 +1940,9 @@ impl GuiState {
                 for item in items.iter_mut().rev() {
                     for tf in item.text_fields.iter_mut().rev() {
                         tf.focused = tf.rect.contains(x, y);
+                        if tf.focused {
+                            tf.set_cursor_from_click(x);
+                        }
                     }
                     for btn in item.buttons.iter_mut().rev() {
                         if btn.rect.contains(x, y) {
@@ -1699,6 +2073,54 @@ impl GuiState {
         }
         for (_, panel) in &mut self.panels_to_render {
             pop(panel, info_hud);
+        }
+    }
+
+    pub fn on_text_nav_key(&mut self, code: winit::keyboard::KeyCode, ctrl_held: bool) {
+        fn nav(el: &mut GuiElement, code: winit::keyboard::KeyCode, ctrl_held: bool) {
+            match el {
+                GuiElement::TextField(tf) if tf.focused => {
+                    match code {
+                        winit::keyboard::KeyCode::ArrowUp => tf.move_cursor_home(),
+                        winit::keyboard::KeyCode::ArrowDown => tf.move_cursor_end(),
+                        winit::keyboard::KeyCode::ArrowLeft if ctrl_held => tf.move_cursor_word_left(),
+                        winit::keyboard::KeyCode::ArrowRight if ctrl_held => tf.move_cursor_word_right(),
+                        winit::keyboard::KeyCode::ArrowLeft => tf.move_cursor_left(),
+                        winit::keyboard::KeyCode::ArrowRight => tf.move_cursor_right(),
+                        _ => {}
+                    }
+                }
+                GuiElement::ScrollArea { items, children, .. } => {
+                    for item in items.iter_mut() {
+                        for tf in item.text_fields.iter_mut() {
+                            if tf.focused {
+                                nav(&mut GuiElement::TextField(tf.clone()), code, ctrl_held);
+                                match code {
+                                    winit::keyboard::KeyCode::ArrowUp => tf.move_cursor_home(),
+                                    winit::keyboard::KeyCode::ArrowDown => tf.move_cursor_end(),
+                                    winit::keyboard::KeyCode::ArrowLeft if ctrl_held => tf.move_cursor_word_left(),
+                                    winit::keyboard::KeyCode::ArrowRight if ctrl_held => tf.move_cursor_word_right(),
+                                    winit::keyboard::KeyCode::ArrowLeft => tf.move_cursor_left(),
+                                    winit::keyboard::KeyCode::ArrowRight => tf.move_cursor_right(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    for c in children {
+                        nav(c, code, ctrl_held);
+                    }
+                }
+                GuiElement::Panel { children, .. } => {
+                    for c in children {
+                        nav(c, code, ctrl_held);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, panel) in &mut self.panels_to_render {
+            nav(panel, code, ctrl_held);
         }
     }
 
