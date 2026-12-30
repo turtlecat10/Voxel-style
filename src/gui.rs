@@ -1,7 +1,9 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::camera::Camera;
-use crate::info_hud::{InfoHudConfig, InfoLineKind};
+use crate::info_hud::{is_valid_format_spec, is_valid_line_index, InfoHudConfig, InfoLineKind};
 use crate::keybinds::{keycode_display_name, KeybindAction, Keybinds};
 use crate::inventory::{HOTBAR_SLOTS, INVENTORY_COLS, INVENTORY_ROWS, INVENTORY_SLOTS};
 use crate::player::Player;
@@ -13,11 +15,17 @@ const BASE_INFO_ROW_H: f32 = 40.0;
 const BASE_INFO_ROW_GAP: f32 = 6.0;
 const BASE_GUI_WIDTH: f32 = 1280.0;
 const BASE_GUI_HEIGHT: f32 = 720.0;
+pub const MIN_USER_GUI_SCALE: f32 = 0.75;
+pub const MAX_USER_GUI_SCALE: f32 = 2.0;
 
 pub fn compute_gui_scale(width: f32, height: f32) -> f32 {
     let sx = width.max(1.0) / BASE_GUI_WIDTH;
     let sy = height.max(1.0) / BASE_GUI_HEIGHT;
     sx.min(sy).max(1.0)
+}
+
+pub fn compute_effective_gui_scale(width: f32, height: f32, user_scale: f32) -> f32 {
+    (compute_gui_scale(width, height) * user_scale.clamp(MIN_USER_GUI_SCALE, MAX_USER_GUI_SCALE)).max(0.75)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -163,12 +171,12 @@ impl ElementListLayout {
 }
 
 #[derive(Debug)]
-pub struct GuiVarBinding<'a> {
+pub struct GuiVarBinding {
     pub var_ref: GuiVarRef,
-    pub target_text: Option<&'a mut String>,
+    pub target_text: Option<Rc<RefCell<String>>>,
 }
 
-impl<'a> GuiVarBinding<'a> {
+impl GuiVarBinding {
     pub fn new(var_ref: GuiVarRef) -> Self {
         Self {
             var_ref,
@@ -176,7 +184,7 @@ impl<'a> GuiVarBinding<'a> {
         }
     }
 
-    pub fn with_text_ref(var_ref: GuiVarRef, target_text: &'a mut String) -> Self {
+    pub fn with_text_ref(var_ref: GuiVarRef, target_text: Rc<RefCell<String>>) -> Self {
         Self {
             var_ref,
             target_text: Some(target_text),
@@ -185,28 +193,31 @@ impl<'a> GuiVarBinding<'a> {
 }
 
 pub struct GuiVarContext<'a> {
-    pub player: &'a Player,
-    pub camera: &'a Camera,
-    pub info_hud: &'a InfoHudConfig,
+    pub player: &'a Rc<RefCell<Player>>,
+    pub camera: &'a Rc<RefCell<Camera>>,
+    pub info_hud: &'a Rc<RefCell<InfoHudConfig>>,
 }
 
 impl<'a> GuiVarContext<'a> {
     pub fn resolve_var(&self, var_ref: GuiVarRef) -> Option<String> {
+        let hud = self.info_hud.borrow();
+        let cam = self.camera.borrow();
+        let ply = self.player.borrow();
         match var_ref {
             GuiVarRef::None => None,
-            GuiVarRef::PlayerSpeed => Some(format!("{:.2}", self.info_hud.speed_abs)),
-            GuiVarRef::PlayerSpeedX => Some(format!("{:.2}", self.info_hud.speed_xyz.x)),
-            GuiVarRef::PlayerSpeedY => Some(format!("{:.2}", self.info_hud.speed_xyz.y)),
-            GuiVarRef::PlayerSpeedZ => Some(format!("{:.2}", self.info_hud.speed_xyz.z)),
-            GuiVarRef::PlayerPosX => Some(format!("{:.2}", self.player.position.x)),
-            GuiVarRef::PlayerPosY => Some(format!("{:.2}", self.player.position.y)),
-            GuiVarRef::PlayerPosZ => Some(format!("{:.2}", self.player.position.z)),
-            GuiVarRef::CameraFov => Some(format!("{:.0}", self.camera.fov_degrees)),
+            GuiVarRef::PlayerSpeed => Some(format!("{:.2}", hud.speed_abs)),
+            GuiVarRef::PlayerSpeedX => Some(format!("{:.2}", hud.speed_xyz.x)),
+            GuiVarRef::PlayerSpeedY => Some(format!("{:.2}", hud.speed_xyz.y)),
+            GuiVarRef::PlayerSpeedZ => Some(format!("{:.2}", hud.speed_xyz.z)),
+            GuiVarRef::PlayerPosX => Some(format!("{:.2}", ply.position.x)),
+            GuiVarRef::PlayerPosY => Some(format!("{:.2}", ply.position.y)),
+            GuiVarRef::PlayerPosZ => Some(format!("{:.2}", ply.position.z)),
+            GuiVarRef::CameraFov => Some(format!("{:.0}", cam.fov_degrees)),
             GuiVarRef::KeybindActionRef(action) => Some(action.label().to_string()),
             GuiVarRef::InfoLineRef(kind) => Some(format!("{:?}", kind).to_ascii_uppercase()),
-            GuiVarRef::InfoLineIndex(kind) => Some(self.info_hud.line(kind).line_index.to_string()),
-            GuiVarRef::InfoLabel(kind) => Some(self.info_hud.line(kind).label.clone()),
-            GuiVarRef::InfoFormat(kind) => Some(self.info_hud.line(kind).format.clone()),
+            GuiVarRef::InfoLineIndex(kind) => Some(hud.line(kind).line_index.to_string()),
+            GuiVarRef::InfoLabel(kind) => Some(hud.line(kind).label.clone()),
+            GuiVarRef::InfoFormat(kind) => Some(hud.line(kind).format.clone()),
         }
     }
 
@@ -308,12 +319,13 @@ impl Rect {
     }
 }
 pub struct GuiContext<'a> {
-    pub screen_mode: &'a mut ScreenMode,
-    pub camera: &'a mut Camera,
-    pub keybinds: &'a mut Keybinds,
-    pub info_hud: &'a mut InfoHudConfig,
+    pub screen_mode: Rc<RefCell<ScreenMode>>,
+    pub camera: Rc<RefCell<Camera>>,
+    pub keybinds: Rc<RefCell<Keybinds>>,
+    pub info_hud: Rc<RefCell<InfoHudConfig>>,
     pub active_screens: &'a mut Vec<GuiScreen>,
     pub listening_action: &'a mut Option<KeybindAction>,
+    pub user_gui_scale: Rc<RefCell<f32>>,
     pub target_rebind_action: Option<KeybindAction>,
     pub target_line_kind: Option<InfoLineKind>,
     pub needs_renderer_camera_update: bool,
@@ -434,7 +446,7 @@ macro_rules! button {
 pub fn resume_game(ctx: &mut GuiContext<'_>) {
     ctx.active_screens.clear();
     *ctx.listening_action = None;
-    *ctx.screen_mode = ScreenMode::Playing;
+    *ctx.screen_mode.borrow_mut() = ScreenMode::Playing;
     ctx.needs_rebuild = false;
 }
 
@@ -450,8 +462,9 @@ pub fn close_gui(screen: GuiScreen, ctx: &mut GuiContext<'_>) {
     *ctx.listening_action = None;
     ctx.active_screens.retain(|&s| s != screen);
     // ctx.active_screens.sort_by_key(|s| s.priority());
-    if ctx.active_screens.is_empty() && *ctx.screen_mode == ScreenMode::Paused {
-        *ctx.screen_mode = ScreenMode::Playing;
+    let is_paused = *ctx.screen_mode.borrow() == ScreenMode::Paused;
+    if ctx.active_screens.is_empty() && is_paused {
+        *ctx.screen_mode.borrow_mut() = ScreenMode::Playing;
     }
     ctx.needs_rebuild = true;
 }
@@ -465,13 +478,14 @@ pub fn open_info_hud_gui(ctx: &mut GuiContext<'_>) {
 }
 
 pub fn toggle_info_hud_visible(ctx: &mut GuiContext<'_>) {
-    ctx.info_hud.toggle_hud_visible();
+    ctx.info_hud.borrow_mut().toggle_hud_visible();
     ctx.needs_rebuild = true;
 }
 
 pub fn toggle_info_line_enabled(ctx: &mut GuiContext<'_>) {
     if let Some(kind) = ctx.target_line_kind {
-        let line = ctx.info_hud.line_mut(kind);
+        let mut hud = ctx.info_hud.borrow_mut();
+        let line = hud.line_mut(kind);
         line.enabled = !line.enabled;
         ctx.needs_rebuild = true;
     }
@@ -479,7 +493,8 @@ pub fn toggle_info_line_enabled(ctx: &mut GuiContext<'_>) {
 
 pub fn decrement_info_line_index(ctx: &mut GuiContext<'_>) {
     if let Some(kind) = ctx.target_line_kind {
-        let line = ctx.info_hud.line_mut(kind);
+        let mut hud = ctx.info_hud.borrow_mut();
+        let line = hud.line_mut(kind);
         line.line_index = line.line_index.saturating_sub(1);
         ctx.needs_rebuild = true;
     }
@@ -487,7 +502,8 @@ pub fn decrement_info_line_index(ctx: &mut GuiContext<'_>) {
 
 pub fn increment_info_line_index(ctx: &mut GuiContext<'_>) {
     if let Some(kind) = ctx.target_line_kind {
-        let line = ctx.info_hud.line_mut(kind);
+        let mut hud = ctx.info_hud.borrow_mut();
+        let line = hud.line_mut(kind);
         line.line_index = (line.line_index + 1).min(32);
         ctx.needs_rebuild = true;
     }
@@ -495,7 +511,8 @@ pub fn increment_info_line_index(ctx: &mut GuiContext<'_>) {
 
 pub fn toggle_info_line_side(ctx: &mut GuiContext<'_>) {
     if let Some(kind) = ctx.target_line_kind {
-        let line = ctx.info_hud.line_mut(kind);
+        let mut hud = ctx.info_hud.borrow_mut();
+        let line = hud.line_mut(kind);
         line.side = line.side.toggled();
         ctx.needs_rebuild = true;
     }
@@ -524,7 +541,7 @@ pub fn start_rebind_button(ctx: &mut GuiContext<'_>) {
 
 pub fn reset_keybind_button(ctx: &mut GuiContext<'_>) {
     if let Some(action) = ctx.target_rebind_action {
-        ctx.keybinds.reset_key(action);
+        ctx.keybinds.borrow_mut().reset_key(action);
         if *ctx.listening_action == Some(action) {
             *ctx.listening_action = None;
         }
@@ -532,9 +549,11 @@ pub fn reset_keybind_button(ctx: &mut GuiContext<'_>) {
     }
 }
 
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum GuiAction {
     SetFov(f32),
+    SetGuiScale(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -610,11 +629,14 @@ pub enum TextFieldTarget {
 #[derive(Clone, Debug)]
 pub struct GuiTextField {
     pub rect: Rect,
-    pub text: String,
+    pub text: Rc<RefCell<String>>,
     pub placeholder: String,
     pub bg_color: [f32; 4],
     pub focused_bg_color: [f32; 4],
     pub border_color: [f32; 4],
+    pub invalid_border_color: [f32; 4],
+    pub invalid_bg_color: [f32; 4],
+    pub has_error: bool,
     pub text_color: [f32; 4],
     pub placeholder_color: [f32; 4],
     pub text_scale: f32,
@@ -629,14 +651,17 @@ pub struct GuiTextField {
 
 impl GuiTextField {
     pub fn new(rect: Rect, placeholder: impl Into<String>) -> Self {
-        let text_scale = compute_gui_scale(rect.w, rect.h);
+        let text_scale = (rect.h / 12.0).max(1.0);
         Self {
             rect,
-            text: String::new(),
+            text: Rc::new(RefCell::new(String::new())),
             placeholder: placeholder.into(),
             bg_color: [0.10, 0.10, 0.12, 0.95],
             focused_bg_color: [0.16, 0.16, 0.20, 0.98],
             border_color: [0.45, 0.45, 0.52, 1.0],
+            invalid_border_color: [0.98, 0.22, 0.22, 1.0],
+            invalid_bg_color: [0.35, 0.08, 0.08, 0.96],
+            has_error: false,
             text_color: [0.96, 0.96, 0.98, 1.0],
             placeholder_color: [0.58, 0.58, 0.64, 1.0],
             text_scale,
@@ -650,13 +675,18 @@ impl GuiTextField {
         }
     }
 
+    pub fn set_rect_and_scale(&mut self, rect: Rect) {
+        self.rect = rect;
+        self.text_scale = (rect.h / 12.0).max(1.0);
+    }
+
     pub fn with_max_len(mut self, max_len: usize) -> Self {
         self.max_len = Some(max_len);
         self
     }
 
     fn char_count(&self) -> usize {
-        self.text.chars().count()
+        self.text.borrow().chars().count()
     }
 
     fn clamp_cursor(&mut self) {
@@ -677,17 +707,17 @@ impl GuiTextField {
 
     pub fn move_cursor_left(&mut self) {
         self.clamp_cursor();
-        self.cursor_pos = (self.cursor_pos + 1).min(self.char_count());
+        self.cursor_pos = self.cursor_pos.saturating_sub(1);
     }
 
     pub fn move_cursor_right(&mut self) {
         self.clamp_cursor();
-        self.cursor_pos = (self.cursor_pos - 1).max(0);
+        self.cursor_pos = (self.cursor_pos + 1).min(self.char_count());
     }
 
     pub fn move_cursor_word_left(&mut self) {
         self.clamp_cursor();
-        let chars: Vec<char> = self.text.chars().collect();
+        let chars: Vec<char> = self.text.borrow().chars().collect();
         let mut idx = self.cursor_pos;
         while idx > 0 && chars[idx - 1].is_whitespace() {
             idx -= 1;
@@ -700,7 +730,7 @@ impl GuiTextField {
 
     pub fn move_cursor_word_right(&mut self) {
         self.clamp_cursor();
-        let chars: Vec<char> = self.text.chars().collect();
+        let chars: Vec<char> = self.text.borrow().chars().collect();
         let len = chars.len();
         let mut idx = self.cursor_pos;
         while idx < len && chars[idx].is_whitespace() {
@@ -723,7 +753,7 @@ impl GuiTextField {
         self.cursor_pos = approx_idx.min(self.char_count());
     }
 
-    pub fn connect_vars(&mut self, connected: bool, var_list: impl IntoIterator<Item = GuiVarRef>, info_hud: &mut InfoHudConfig) -> &mut Self {
+    pub fn connect_vars(&mut self, connected: bool, var_list: impl IntoIterator<Item = GuiVarRef>, info_hud: &Rc<RefCell<InfoHudConfig>>) -> &mut Self {
         self.vars = var_list.into_iter().filter(|v| * v != GuiVarRef::None).collect();
         self.connected = connected || !self.vars.is_empty();
         if let Some(&first) = self.vars.first() {
@@ -732,7 +762,7 @@ impl GuiTextField {
         self
     }
 
-    pub fn bind_var(&mut self, var_ref: GuiVarRef, info_hud: &mut InfoHudConfig) -> &mut Self{
+    pub fn bind_var(&mut self, var_ref: GuiVarRef, info_hud: &Rc<RefCell<InfoHudConfig>>) -> &mut Self{
         self.var_ref = var_ref;
         if var_ref != GuiVarRef::None {
             self.connected = true;
@@ -740,59 +770,85 @@ impl GuiTextField {
                 self.vars.push(var_ref);
             }
         }
+        let hud = info_hud.borrow();
         match var_ref {
             GuiVarRef::InfoLineIndex(kind) => {
                 self.target = TextFieldTarget::InfoLineIndex(kind);
-                self.text = info_hud.line(kind).line_index.to_string();
+                let line = hud.line(kind);
+                *self.text.borrow_mut() = hud.line(kind).line_index.to_string();
+                self.has_error = is_valid_line_index(&self.text.borrow()).is_none();
             }
             GuiVarRef::InfoLabel(kind) => {
                 self.target = TextFieldTarget::InfoLabel(kind);
-                self.text = info_hud.line(kind).label.clone();
+                let line = hud.line(kind);
+                *self.text.borrow_mut() = hud.line(kind).label.clone();
+                self.has_error = false;
             }
             GuiVarRef::InfoFormat(kind) => {
                 self.target = TextFieldTarget::InfoFormat(kind);
-                self.text = info_hud.line(kind).format.clone();
+                let line = hud.line(kind);
+                *self.text.borrow_mut() = hud.line(kind).format.clone();
+                self.has_error = !is_valid_format_spec(&self.text.borrow());
             }
             _ => {}
         }
+        drop(hud);
         self.cursor_pos = self.char_count();
-        let binding = GuiVarBinding::with_text_ref(var_ref, &mut self.text);
+        let binding = GuiVarBinding::with_text_ref(var_ref, Rc::clone(&self.text));
         let _ = binding;
         self
     }
 
-    pub fn apply_edit(&mut self, info_hud: &mut InfoHudConfig) {
-        let text = self.text.clone();
-        let mut binding = GuiVarBinding::with_text_ref(self.var_ref, &mut self.text);
-        if let Some(dst) = binding.target_text.as_deref_mut()  {
-            *dst = text;
+    pub fn apply_edit(&mut self, info_hud: &Rc<RefCell<InfoHudConfig>>) {
+        let current_text = self.text.borrow().clone();
+        let mut binding = GuiVarBinding::with_text_ref(self.var_ref, Rc::clone(&self.text));
+        if let Some(dst_rc) = binding.target_text.as_deref()  {
+            *dst_rc.borrow_mut() = current_text.clone();
         }
-        match binding.var_ref {
-            GuiVarRef::InfoLineIndex(kind) => {
-                if let Ok(parsed) = self.text.trim().parse::<usize>() {
-                    info_hud.line_mut(kind).line_index = parsed.min(32);
+        let mut hud = info_hud.borrow_mut();
+        let effective_target = match binding.var_ref {
+            GuiVarRef::InfoLineIndex(kind) => TextFieldTarget::InfoLineIndex(kind),
+            GuiVarRef::InfoLabel(kind) => TextFieldTarget::InfoLabel(kind),
+            GuiVarRef::InfoFormat(kind) => TextFieldTarget::InfoFormat(kind),
+            _ => self.target,
+        };
+
+        match effective_target {
+            TextFieldTarget::InfoLineIndex(kind) => {
+                if let Some(parsed) = is_valid_line_index(&current_text) {
+                    self.has_error = false;
+                    hud.line_mut(kind).line_index = parsed.min(32);
+                } else {
+                    self.has_error = true;
+                    hud.line_mut(kind).line_index = kind.default_line_index();
                 }
             }
-            GuiVarRef::InfoLabel(kind) => info_hud.line_mut(kind).label = self.text.clone(),
-            GuiVarRef::InfoFormat(kind) => info_hud.line_mut(kind).format = self.text.clone(),
-            _ => match self.target {
-                TextFieldTarget::InfoLineIndex(kind) => {
-                    if let Ok(parsed) = self.text.trim().parse::<usize>() {
-                        info_hud.line_mut(kind).line_index = parsed.min(32);
-                    }
+            TextFieldTarget::InfoLabel(kind) => {
+                self.has_error = false;
+                hud.line_mut(kind).label = current_text;
+            }
+            TextFieldTarget::InfoFormat(kind) => {
+                if is_valid_format_spec(&current_text) {
+                    self.has_error = false;
+                    hud.line_mut(kind).format = current_text;
+                } else {
+                    self.has_error = true;
+                    hud.line_mut(kind).format = kind.default_format().to_string();
                 }
-                TextFieldTarget::InfoLabel(kind) => info_hud.line_mut(kind).label = self.text.clone(),
-                TextFieldTarget::InfoFormat(kind) => info_hud.line_mut(kind).format = self.text.clone(),
-                TextFieldTarget::None => {} 
-            },
+            }
+            TextFieldTarget::None => {
+                self.has_error = false;
+            }
         }
     }
 
     pub fn push_char(&mut self, ch: char) {
         self.clamp_cursor();
-        if !ch.is_control() && self.max_len.is_none_or(|m| self.text.chars().count() < m) {
-            let byte_idx = Self::char_to_byte_idx(&self.text, self.cursor_pos);
-            self.text.insert(byte_idx, ch);
+        let can_insert = !ch.is_control() && self.max_len.is_none_or(|m| self.text.borrow().chars().count() < m);
+        if can_insert {
+            let mut s= self.text.borrow_mut();
+            let byte_idx = Self::char_to_byte_idx(&s, self.cursor_pos);
+            s.insert(byte_idx, ch);
             self.cursor_pos += 1;
         }
     }
@@ -800,12 +856,12 @@ impl GuiTextField {
     pub fn pop_char(&mut self) {
         self.clamp_cursor();
         if self.cursor_pos > 0 {
-            let start = Self::char_to_byte_idx(&self.text, self.cursor_pos - 1);
-            let end = Self::char_to_byte_idx(&self.text, self.cursor_pos);
-            self.text.replace_range(start..end, "");
+            let mut s = self.text.borrow_mut();
+            let start = Self::char_to_byte_idx(&s, self.cursor_pos - 1);
+            let end = Self::char_to_byte_idx(&s, self.cursor_pos);
+            s.replace_range(start..end, "");
             self.cursor_pos -= 1;
         }
-        self.text.pop();
     }
 }
 
@@ -1045,6 +1101,7 @@ pub struct GuiState {
     pub active_screens: Vec<GuiScreen>,
     pub panels_to_render: Vec<(GuiScreen, GuiElement)>,
     pub cursor_pos: [f32; 2],
+    pub user_gui_scale: Rc<RefCell<f32>>,
     listening_action: Option<KeybindAction>,
     screen_size: [f32; 2],
     keybind_name_hitboxes: Vec<KeybindNameHitbox>,
@@ -1056,13 +1113,15 @@ pub struct GuiState {
 }
 
 impl GuiState {
-    pub fn build_pause_menu(width: f32, height: f32, current_fov: f32, info_hud: &InfoHudConfig) -> Self {
-        let default_player = Player::new(glam::Vec3::ZERO);
-        let default_camera = Camera::new(width.max(1.0) / height.max(1.0));
+    pub fn build_pause_menu(width: f32, height: f32, current_fov: f32, info_hud: &Rc<RefCell<InfoHudConfig>>) -> Self {
+        let default_player = Rc::new(RefCell::new(Player::new(glam::Vec3::ZERO)));
+        let default_camera = Rc::new(RefCell::new(Camera::new(width.max(1.0) / height.max(1.0))));
+        let user_gui_scale = Rc::new(RefCell::new(1.0_f32));
         let mut state = Self {
             active_screens: vec![],
             panels_to_render: Vec::new(),
             cursor_pos: [width * 0.5, height * 0.5],
+            user_gui_scale,
             listening_action: None,
             screen_size: [width, height],
             keybind_name_hitboxes: Vec::new(),
@@ -1072,8 +1131,13 @@ impl GuiState {
             keybinds_scroll_y: 0.0,
             info_hud_scroll_y: 0.0,
         };
-        state.rebuild(current_fov, &Keybinds::default(), info_hud, &default_player, &default_camera);
+        let default_keybinds = Rc::new(RefCell::new(Keybinds::default()));
+        state.rebuild(current_fov, &default_keybinds, info_hud, &default_player, &default_camera);
         state
+    }
+
+    pub fn effective_scale(&self) -> f32 {
+        compute_effective_gui_scale(self.screen_size[0], self.screen_size[1], *self.user_gui_scale.borrow())
     }
 
     pub fn current_screen(&self) -> GuiScreen {
@@ -1084,10 +1148,10 @@ impl GuiState {
         &mut self,
         screen: GuiScreen,
         current_fov: f32,
-        keybinds: &Keybinds,
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         if !self.active_screens.contains(&screen) {
             self.active_screens.push(screen);
@@ -1100,19 +1164,20 @@ impl GuiState {
 
     pub fn step_back_one_layer(
         &mut self, 
-        screen_mode: &mut ScreenMode,
-        camera: &mut Camera,
-        keybinds: &mut Keybinds,
-        info_hud: &mut InfoHudConfig,
-        player: &Player,
+        screen_mode: Rc<RefCell<ScreenMode>>,
+        camera: Rc<RefCell<Camera>>,
+        keybinds: Rc<RefCell<Keybinds>>,
+        info_hud: Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
     ) -> bool {
         let mut ctx = GuiContext {
             screen_mode,
-            camera,
-            keybinds,
-            info_hud,
+            camera: Rc::clone(&camera),
+            keybinds: Rc::clone(&keybinds),
+            info_hud: Rc::clone(&info_hud),
             active_screens: &mut self.active_screens,
             listening_action: &mut self.listening_action,
+            user_gui_scale: Rc::clone(&self.user_gui_scale),
             target_rebind_action: None,
             target_line_kind: None,
             needs_renderer_camera_update: false,
@@ -1124,7 +1189,8 @@ impl GuiState {
             self.keybinds_scroll_y = 0.0;
             self.info_hud_scroll_y = 0.0;
             self.clear_hover();
-            self.rebuild(camera.fov_degrees, keybinds, info_hud, player, camera);
+            let fov = camera.borrow().fov_degrees;
+            self.rebuild(fov, &keybinds, &info_hud, player, &camera);
         }
         true
     }
@@ -1132,10 +1198,10 @@ impl GuiState {
     pub fn open_pause_menu(
         &mut self, 
         current_fov: f32, 
-        keybinds: &Keybinds, 
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>, 
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         self.active_screens = vec![GuiScreen::Pause];
         self.listening_action = None;
@@ -1148,10 +1214,10 @@ impl GuiState {
     pub fn open_keybinds_menu(
         &mut self, 
         current_fov: f32, 
-        keybinds: &Keybinds, 
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>, 
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         self.call_panel(GuiScreen::Keybinds, current_fov, keybinds, info_hud, player, camera);
     }
@@ -1159,10 +1225,10 @@ impl GuiState {
     pub fn open_info_hud_menu(
         &mut self, 
         current_fov: f32,
-        keybinds: &Keybinds, 
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>, 
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         self.call_panel(GuiScreen::InfoHud, current_fov, keybinds, info_hud, player, camera);
     }
@@ -1171,10 +1237,10 @@ impl GuiState {
         &mut self, 
         action: Option<KeybindAction>, 
         current_fov: f32, 
-        keybinds: &Keybinds,
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         self.listening_action = action;
         self.rebuild(current_fov, keybinds, info_hud, player, camera);
@@ -1195,7 +1261,7 @@ impl GuiState {
     }
 
     fn keybinds_list_viewport(&self) -> Rect {
-        let s = self.gui_scale();
+        let s = self.effective_scale();
         let panel_w = 720.0 * s;
         let panel_h = 440.0 * s;
         let panel_x = (self.screen_size[0] - panel_w) * 0.5;
@@ -1206,9 +1272,9 @@ impl GuiState {
     fn info_hud_list_viewport(&self) -> Rect {
         let w = self.screen_size[0].max(1.0);
         let h = self.screen_size[1].max(1.0);
-        let s = compute_gui_scale(w, h);
+        let s = self.effective_scale();
         let pad_x = 12.0 * s;
-        let top_y = 76.0 * s;
+        let top_y = 78.0 * s;
         let bot_h = 48.0 * s;
         Rect::new(pad_x, top_y, (w - pad_x * 2.0).max(120.0), (h - top_y - bot_h).max(80.0))
     }
@@ -1246,12 +1312,12 @@ impl GuiState {
         &mut self, 
         delta_y: f32, 
         current_fov: f32, 
-        keybinds: &Keybinds, 
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
-        let s = self.gui_scale();
+        let s = self.effective_scale();
         match self.current_screen() {
             GuiScreen::Keybinds => {
                 let vp = self.keybinds_list_viewport();
@@ -1298,10 +1364,10 @@ impl GuiState {
         &mut self, 
         now: Instant, 
         current_fov: f32, 
-        keybinds: &Keybinds, 
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         let current_hover = self.detect_hovered_name(self.cursor_pos[0], self.cursor_pos[1]);
         if current_hover != self.hovered_action {
@@ -1329,17 +1395,19 @@ impl GuiState {
         width: f32,
         height: f32,
         current_fov: f32,
-        keybinds: &Keybinds,
-        info_hud: &InfoHudConfig,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
         vars: &GuiVarContext<'_>,
         hitboxes: &mut Vec<KeybindNameHitbox>,
     ) -> GuiElement {
+        let user_scale = *self.user_gui_scale.borrow();
         match screen {
-            GuiScreen::Pause => Self::make_pause_root(width, height, current_fov, vars),
+            GuiScreen::Pause => Self::make_pause_root(width, height, current_fov, user_scale, vars),
             GuiScreen::Keybinds => Self::make_keybinds_root(
                 width,
                 height,
-                keybinds,
+                user_scale,
+                &keybinds.borrow(),
                 self.listening_action,
                 if self.showing_hovered_description {
                     self.hovered_action
@@ -1350,17 +1418,17 @@ impl GuiState {
                 vars,
                 hitboxes,
             ),
-            GuiScreen::InfoHud => Self::make_info_hud_root(width, height, info_hud, self.info_hud_scroll_y, vars),
+            GuiScreen::InfoHud => Self::make_info_hud_root(width, height, user_scale, info_hud, self.info_hud_scroll_y, vars),
         }
     }
 
     pub fn rebuild(
         &mut self,
         current_fov: f32,
-        keybinds: &Keybinds,
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         let width = self.screen_size[0];
         let height = self.screen_size[1];
@@ -1390,24 +1458,35 @@ impl GuiState {
         self.panels_to_render = ordered_panels;
     }
 
-    pub fn make_pause_root(width: f32, height: f32, current_fov: f32, vars: &GuiVarContext<'_>) -> GuiElement {
-        let s = compute_gui_scale(width, height);
-        let panel_w = (340.0 * s).min((width - 24.0).max(160.0));
-        let panel_h = (306.0 * s).min((height - 24.0).max(180.0));
+    pub fn make_pause_root(width: f32, height: f32, current_fov: f32, user_gui_scale: f32, vars: &GuiVarContext<'_>) -> GuiElement {
+        let s = compute_effective_gui_scale(width, height, user_gui_scale);
+        let panel_w = (360.0 * s).min((width - 24.0).max(160.0));
+        let panel_h = (390.0 * s).min((height - 24.0).max(200.0));
         let panel_x = ((width - panel_w) * 0.5).round();
         let panel_y = ((height - panel_h) * 0.5).round();
 
-        let slider_w = (260.0 * s).min((panel_w - 32.0).max(80.0));
+        let slider_w = (270.0 * s).min((panel_w - 32.0).max(80.0));
         let slider_h = 14.0 * s;
         let slider_x = panel_x + (panel_w - slider_w) * 0.5;
-        let slider_y = panel_y + 52.0 * s;
+        let fov_slider_y = panel_y + 52.0 * s;
+        let gui_slider_y = panel_y + 104.0 * s;
 
-        let btn_w = (220.0 * s).min((panel_w - 32.0).max(80.0));
-        let btn_h = 40.0 * s;
+        let btn_w = (230.0 * s).min((panel_w - 32.0).max(80.0));
+        let btn_h = 44.0 * s;
         let btn_x = panel_x + (panel_w - btn_w) * 0.5;
-        let resume_y = panel_y + 104.0 * s;
-        let keybinds_y = panel_y + 154.0 * s;
-        let info_hud_y = panel_y + 204.0 * s;
+        let resume_y = panel_y + 156.0 * s;
+        let keybinds_y = panel_y + 210.0 * s;
+        let info_hud_y = panel_y + 264.0 * s;
+
+        let mut gui_scale_slider = GuiSlider::new(
+            "GUI SCALE",
+            Rect::new(slider_x, gui_slider_y, slider_w, slider_h),
+            MIN_USER_GUI_SCALE,
+            MAX_USER_GUI_SCALE,
+            user_gui_scale,
+            s,
+        );
+        gui_scale_slider.decimals = 2;
 
         GuiElement::panel(
             Rect::new(0.0, 0.0, width, height),
@@ -1428,12 +1507,13 @@ impl GuiState {
                         ),
                         GuiElement::slider(GuiSlider::new(
                             "FOV",
-                            Rect::new(slider_x, slider_y, slider_w, slider_h),
+                            Rect::new(slider_x, fov_slider_y, slider_w, slider_h),
                             40.0,
                             110.0,
                             current_fov,
                             s,
                         )),
+                        GuiElement::slider(gui_scale_slider),
                         GuiElement::button(
                             GuiButton::quick(Rect::new(btn_x, resume_y, btn_w, btn_h), "RESUME", 2.0 * s, resume_game)
                                 .colors([0.26, 0.26, 0.30, 1.0], [0.38, 0.38, 0.44, 1.0]),
@@ -1454,25 +1534,27 @@ impl GuiState {
 
     fn make_info_hud_root(
         width: f32, 
-        height: f32, 
-        info_hud: &InfoHudConfig, 
+        height: f32,
+        user_gui_scale: f32,
+        info_hud: &Rc<RefCell<InfoHudConfig>>, 
         scroll_y: f32,
         vars: &GuiVarContext<'_>,
     ) -> GuiElement {
         let _ = vars;
-        let s = compute_gui_scale(width, height);
+        let s = compute_effective_gui_scale(width, height, user_gui_scale);
         let panel_w = width.max(240.0);
         let panel_h = height.max(220.0);
         let panel_x = 0.0;
         let panel_y = 0.0;
         let row_h = BASE_INFO_ROW_H * s;
         let row_gap = BASE_INFO_ROW_GAP * s;
-        let mut mutable_hud = info_hud.clone();
+        let hud_borrowed = info_hud.borrow();
+        let hud_visible = hud_borrowed.hud_visible;
 
         let mut children = Vec::new();
         children.push(GuiElement::label(
             GuiLabel::new(
-                Rect::new(panel_x + 14.0 * s, panel_y + 12.0 * s, panel_w * 0.4, 24.0 * s),
+                Rect::new(panel_x + 14.0 * s, panel_y + 10.0 * s, panel_w * 0.4, 24.0 * s),
                 "INFO HUD",
                 [0.98, 0.98, 1.0, 1.0],
                 1.8 * s,
@@ -1481,8 +1563,8 @@ impl GuiState {
         ));
 
         let toggle_w = (220.0 * s).min((panel_w - 36.0 * s).max(100.0));
-        let toggle_h = 28.0 * s;
-        let toggle_label = if info_hud.hud_visible { "HUD: VISIBLE" } else { "HUD: HIDDEN" };
+        let toggle_h = 30.0 * s;
+        let toggle_label = if hud_visible { "HUD: VISIBLE" } else { "HUD: HIDDEN" };
         children.push(GuiElement::button(
             GuiButton::quick(
                 Rect::new(panel_x + (panel_w - toggle_w) * 0.5, panel_y + 42.0 * s, toggle_w, toggle_h),
@@ -1490,21 +1572,22 @@ impl GuiState {
                 1.6 * s,
                 toggle_info_hud_visible,
             ).colors(
-                if info_hud.hud_visible { [0.22, 0.42, 0.28, 1.0] } else { [0.42, 0.24, 0.24, 1.0] },
-                if info_hud.hud_visible { [0.30, 0.54, 0.36, 1.0] } else { [0.55, 0.30, 0.30, 1.0] },
+                if hud_visible { [0.22, 0.42, 0.28, 1.0] } else { [0.42, 0.24, 0.24, 1.0] },
+                if hud_visible { [0.30, 0.54, 0.36, 1.0] } else { [0.55, 0.30, 0.30, 1.0] },
             ),
         ));
 
+        let list_top_y = panel_y + 78.0 * s;
         let list_rect = Rect::new(
             panel_x + 12.0 * s,
-            panel_y + 46.0 *s,
+            list_top_y,
             (panel_w - 28.0 * s).max(120.0),
             (panel_h - 138.0 * s).max(80.0),
         );
         let mut items = Vec::new();
 
         let mut ordered_kinds: Vec<(usize, usize, InfoLineKind)> = InfoLineKind::ALL.iter().copied()
-            .enumerate().map(|(orig_idx, kind)| (info_hud.line(kind).line_index, orig_idx, kind))
+            .enumerate().map(|(orig_idx, kind)| (hud_borrowed.line(kind).line_index, orig_idx, kind))
             .collect();
         ordered_kinds.sort_by_key(|&(line_idx, orig_idx, _)| (line_idx, orig_idx));
 
@@ -1515,7 +1598,7 @@ impl GuiState {
         let mut same_index_seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
 
         for (i, &(line_idx, _, kind)) in ordered_kinds.iter().enumerate() {
-            let cfg = info_hud.line(kind);
+            let cfg = hud_borrowed.line(kind).clone();
             let ry = list_rect.y + i as f32 * (row_h + row_gap) - scroll_y;
             let rx = list_rect.x + 8.0 * s;
             let rw = (list_rect.w - 24.0 * s).max(120.0);
@@ -1582,7 +1665,8 @@ impl GuiState {
             );
 
             let mut idx_tf = GuiTextField::new(rects[3], num_badge.as_str()).with_max_len(4);
-            idx_tf.bind_var(GuiVarRef::InfoLineIndex(kind), &mut mutable_hud);
+            idx_tf.set_rect_and_scale(rects[3]);
+            idx_tf.bind_var(GuiVarRef::InfoLineIndex(kind), info_hud);
             item.text_fields.push(idx_tf);
 
             item.buttons.push(
@@ -1592,7 +1676,8 @@ impl GuiState {
             );
 
             let mut fmt_tf = GuiTextField::new(rects[5], "FORMAT (.2f, ...)").with_max_len(48);
-            fmt_tf.bind_var(GuiVarRef::InfoFormat(kind), &mut mutable_hud);
+            fmt_tf.set_rect_and_scale(rects[5]);
+            fmt_tf.bind_var(GuiVarRef::InfoFormat(kind), info_hud);
             item.text_fields.push(fmt_tf);
 
             items.push(item);
@@ -1633,6 +1718,7 @@ impl GuiState {
     fn make_keybinds_root(
         width: f32,
         height: f32,
+        user_gui_scale: f32,
         keybinds: &Keybinds,
         listening: Option<KeybindAction>,
         tooltip_action: Option<KeybindAction>,
@@ -1641,7 +1727,7 @@ impl GuiState {
         hitboxes: &mut Vec<KeybindNameHitbox>,
     ) -> GuiElement {
         let _ = vars;
-        let s = compute_gui_scale(width, height);
+        let s = compute_effective_gui_scale(width, height, user_gui_scale);
         let panel_w = (720.0 * s).min((width - 24.0).max(240.0));
         let panel_h = (440.0 * s).min((height - 24.0).max(220.0));
         let panel_x = ((width - panel_w) * 0.5).round();
@@ -1783,10 +1869,10 @@ impl GuiState {
         width: f32, 
         height: f32, 
         current_fov: f32, 
-        keybinds: &Keybinds,
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) {
         self.screen_size = [width, height];
         self.rebuild(current_fov, keybinds, info_hud, player, camera);
@@ -1795,14 +1881,14 @@ impl GuiState {
     pub fn fov_value(&self) -> Option<f32> {
         fn find_fov(el: &GuiElement) -> Option<f32> {
             match el {
-                GuiElement::Slider(s) => Some(s.value),
+                GuiElement::Slider(s) if s.label == "FOV" => Some(s.value),
                 GuiElement::Panel { children, .. } => children.iter().find_map(find_fov), 
                 GuiElement::ScrollArea { items, children, .. } => { 
                     children.iter().find_map(find_fov).or_else(|| { 
                         items.iter().flat_map(|it| it.buttons.iter()).find_map(|_| None) 
                     }) 
                 } 
-                GuiElement::Button(_) | GuiElement::TextField(_) | GuiElement::Label(_) => None,
+                GuiElement::Button(_) | GuiElement::TextField(_) | GuiElement::Label(_) | GuiElement::Slider(_) => None,
             }
         }
         self.panels_to_render.iter().find_map(|(_, el)| find_fov(el))
@@ -1814,10 +1900,10 @@ impl GuiState {
         y: f32,
         now: Instant,
         current_fov: f32,
-        keybinds: &Keybinds,
-        info_hud: &InfoHudConfig,
-        player: &Player,
-        camera: &Camera,
+        keybinds: &Rc<RefCell<Keybinds>>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
+        camera: &Rc<RefCell<Camera>>,
     ) -> Option<GuiAction> {
         self.cursor_pos = [x, y];
         self.update_hover(now, current_fov, keybinds, info_hud, player, camera);
@@ -1833,7 +1919,12 @@ impl GuiState {
         match el {
             GuiElement::Slider(s) if s.dragging => {
                 let val = s.set_from_cursor_x(x);
-                Some(GuiAction::SetFov(val))
+                if s.label == "GUI SCALE" {
+                    Some(GuiAction::SetGuiScale(val))
+                } else {
+                    Some(GuiAction::SetFov(val))
+                }
+                // Some(GuiAction::SetFov(val))
             }
             GuiElement::Panel { children, .. } => {
                 for c in children {
@@ -1851,18 +1942,18 @@ impl GuiState {
         &mut self, 
         x: f32, 
         y: f32,
-        screen_mode: &mut ScreenMode,
-        camera: &mut Camera,
-        keybinds: &mut Keybinds,
-        info_hud: &mut InfoHudConfig,
-        player: &Player,
+        screen_mode: Rc<RefCell<ScreenMode>>,
+        camera: Rc<RefCell<Camera>>,
+        keybinds: Rc<RefCell<Keybinds>>,
+        info_hud: Rc<RefCell<InfoHudConfig>>,
+        player: &Rc<RefCell<Player>>,
     ) -> (Option<GuiAction>, bool) {
         self.cursor_pos = [x, y];
         let mut clicked_button: Option<(GuiUpdateFn, Option<KeybindAction>, Option<InfoLineKind>)> = None;
         let mut slider_action = None;
 
         for (_, panel) in self.panels_to_render.iter_mut().rev() {
-            if let Some(act) = Self::handle_press(panel, x, y, &mut clicked_button) {
+            if let Some(act) = Self::handle_press(panel, x, y, &mut clicked_button, &info_hud) {
                 slider_action = Some(act);
             }
             if clicked_button.is_some() || slider_action.is_some() {
@@ -1874,11 +1965,12 @@ impl GuiState {
         if let Some((update_fn, rebind_action, line_kind)) = clicked_button {
             let mut ctx = GuiContext {
                 screen_mode,
-                camera,
-                keybinds,
-                info_hud,
+                camera: Rc::clone(&camera),
+                keybinds: Rc::clone(&keybinds),
+                info_hud: Rc::clone(&info_hud),
                 active_screens: &mut self.active_screens,
                 listening_action: &mut self.listening_action,
+                user_gui_scale: Rc::clone(&self.user_gui_scale),
                 target_rebind_action: rebind_action,
                 target_line_kind: line_kind,
                 needs_renderer_camera_update: false,
@@ -1889,7 +1981,8 @@ impl GuiState {
             if ctx.needs_rebuild {
                 self.keybinds_scroll_y = 0.0;
                 self.clear_hover();
-                self.rebuild(camera.fov_degrees, keybinds, info_hud, player, camera);
+                let fov = camera.borrow().fov_degrees;
+                self.rebuild(fov, &keybinds, &info_hud, player, &camera);
             }
         }
 
@@ -1901,6 +1994,7 @@ impl GuiState {
         x: f32, 
         y: f32,
         clicked_button: &mut Option<(GuiUpdateFn, Option<KeybindAction>, Option<InfoLineKind>)>,
+        info_hud: &Rc<RefCell<InfoHudConfig>>,
     ) -> Option<GuiAction> {
         match el {
             GuiElement::Button(btn) if btn.rect.contains(x, y) => {
@@ -1917,14 +2011,22 @@ impl GuiState {
                 if hit_rect.contains(x, y) {
                     s.dragging = true;
                     let val = s.set_from_cursor_x(x);
-                    return Some(GuiAction::SetFov(val));
+                    if s.label == "GUI SCALE" {
+                        return Some(GuiAction::SetGuiScale(val));
+                    } else {
+                        return Some(GuiAction::SetFov(val));
+                    }
+                    // return Some(GuiAction::SetFov(val));
                 }
                 None
             }
             GuiElement::TextField(tf) => {
+                let was_focused = tf.focused;
                 tf.focused = tf.rect.contains(x, y);
                 if tf.focused {
                     tf.set_cursor_from_click(x);
+                } else if was_focused {
+                    tf.apply_edit(info_hud);
                 }
                 None
             }
@@ -1932,16 +2034,22 @@ impl GuiState {
                 if !rect.contains(x, y) {
                     for item in items.iter_mut() {
                         for tf in item.text_fields.iter_mut() {
-                            tf.focused = false;
+                            if tf.focused {
+                                tf.focused = false;
+                                tf.apply_edit(info_hud);
+                            }
                         }
                     }
                     return None;
                 }
                 for item in items.iter_mut().rev() {
                     for tf in item.text_fields.iter_mut().rev() {
+                        let was_focused = tf.focused;
                         tf.focused = tf.rect.contains(x, y);
                         if tf.focused {
                             tf.set_cursor_from_click(x);
+                        } else if was_focused {
+                            tf.apply_edit(info_hud);
                         }
                     }
                     for btn in item.buttons.iter_mut().rev() {
@@ -1952,7 +2060,7 @@ impl GuiState {
                     }
                 }
                 for c in children.iter_mut().rev() {
-                    if let Some(act) = Self::handle_press(c, x, y, clicked_button) {
+                    if let Some(act) = Self::handle_press(c, x, y, clicked_button, info_hud) {
                         return Some(act);
                     }
                     if clicked_button.is_some() {
@@ -1964,7 +2072,7 @@ impl GuiState {
 
             GuiElement::Panel { children, .. } => {
                 for c in children.iter_mut().rev() {
-                    if let Some(act) = Self::handle_press(c, x, y, clicked_button) {
+                    if let Some(act) = Self::handle_press(c, x, y, clicked_button, info_hud) {
                         return Some(act);
                     }
                     if clicked_button.is_some() {
@@ -2010,8 +2118,8 @@ impl GuiState {
         self.panels_to_render.iter().any(|(_, panel)| check(panel))
     }
 
-    pub fn on_text_input(&mut self, ch: char, info_hud: &mut InfoHudConfig) {
-        fn push(el: &mut GuiElement, ch: char, info_hud: &mut InfoHudConfig) {
+    pub fn on_text_input(&mut self, ch: char, info_hud: &Rc<RefCell<InfoHudConfig>>) {
+        fn push(el: &mut GuiElement, ch: char, info_hud: &Rc<RefCell<InfoHudConfig>>) {
             match el {
                 GuiElement::TextField(tf) if tf.focused => {
                     tf.push_char(ch);
@@ -2043,8 +2151,8 @@ impl GuiState {
         }
     }
 
-    pub fn on_backspace(&mut self, info_hud: &mut InfoHudConfig) {
-        fn pop(el: &mut GuiElement, info_hud: &mut InfoHudConfig) {
+    pub fn on_backspace(&mut self, info_hud: &Rc<RefCell<InfoHudConfig>>) {
+        fn pop(el: &mut GuiElement, info_hud: &Rc<RefCell<InfoHudConfig>>) {
             match el {
                 GuiElement::TextField(tf) if tf.focused => {
                     tf.pop_char();
@@ -2077,33 +2185,27 @@ impl GuiState {
     }
 
     pub fn on_text_nav_key(&mut self, code: winit::keyboard::KeyCode, ctrl_held: bool) {
+        fn apply_nav(tf: &mut GuiTextField, code: winit::keyboard::KeyCode, ctrl_held: bool) {
+            match code {
+                winit::keyboard::KeyCode::ArrowUp => tf.move_cursor_home(),
+                winit::keyboard::KeyCode::ArrowDown => tf.move_cursor_end(),
+                winit::keyboard::KeyCode::ArrowLeft if ctrl_held => tf.move_cursor_word_left(),
+                winit::keyboard::KeyCode::ArrowRight if ctrl_held => tf.move_cursor_word_right(),
+                winit::keyboard::KeyCode::ArrowLeft => tf.move_cursor_left(),
+                winit::keyboard::KeyCode::ArrowRight => tf.move_cursor_right(),
+                _ => {}
+            }
+        }
         fn nav(el: &mut GuiElement, code: winit::keyboard::KeyCode, ctrl_held: bool) {
             match el {
                 GuiElement::TextField(tf) if tf.focused => {
-                    match code {
-                        winit::keyboard::KeyCode::ArrowUp => tf.move_cursor_home(),
-                        winit::keyboard::KeyCode::ArrowDown => tf.move_cursor_end(),
-                        winit::keyboard::KeyCode::ArrowLeft if ctrl_held => tf.move_cursor_word_left(),
-                        winit::keyboard::KeyCode::ArrowRight if ctrl_held => tf.move_cursor_word_right(),
-                        winit::keyboard::KeyCode::ArrowLeft => tf.move_cursor_left(),
-                        winit::keyboard::KeyCode::ArrowRight => tf.move_cursor_right(),
-                        _ => {}
-                    }
+                    apply_nav(tf, code, ctrl_held);
                 }
                 GuiElement::ScrollArea { items, children, .. } => {
                     for item in items.iter_mut() {
                         for tf in item.text_fields.iter_mut() {
                             if tf.focused {
-                                nav(&mut GuiElement::TextField(tf.clone()), code, ctrl_held);
-                                match code {
-                                    winit::keyboard::KeyCode::ArrowUp => tf.move_cursor_home(),
-                                    winit::keyboard::KeyCode::ArrowDown => tf.move_cursor_end(),
-                                    winit::keyboard::KeyCode::ArrowLeft if ctrl_held => tf.move_cursor_word_left(),
-                                    winit::keyboard::KeyCode::ArrowRight if ctrl_held => tf.move_cursor_word_right(),
-                                    winit::keyboard::KeyCode::ArrowLeft => tf.move_cursor_left(),
-                                    winit::keyboard::KeyCode::ArrowRight => tf.move_cursor_right(),
-                                    _ => {}
-                                }
+                                apply_nav(tf, code, ctrl_held)
                             }
                         }
                     }
@@ -2125,6 +2227,6 @@ impl GuiState {
     }
 
     fn gui_scale(&self) -> f32 {
-        compute_gui_scale(self.screen_size[0], self.screen_size[1])
+        self.effective_scale()
     }
 }

@@ -66,6 +66,33 @@ impl InfoLineKind {
     }
 }
 
+pub fn is_valid_line_index(text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<usize>().ok().filter(|&v| v <= 32)
+}
+
+pub fn is_valid_format_spec(fmt_spec: &str) -> bool {
+    let trimmed = fmt_spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    for p in parts {
+        let tok = p.trim();
+        if tok.is_empty() {
+            return false;
+        }
+        let num_part = tok.strip_prefix('.').unwrap_or(tok).trim_end_matches(['f', 'F']);
+        if num_part.is_empty() || num_part.parse::<usize>().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum HudSide {
     Left,
@@ -171,9 +198,19 @@ impl InfoHudConfig {
             if !cfg.enabled {
                 continue;
             }
+            let fmt_to_use = if is_valid_format_spec(&cfg.format) {
+                cfg.format.as_str()
+            } else {
+                cfg.kind.default_format()
+            };
+            let idx_to_use = if cfg.line_index <= 32 {
+                cfg.line_index
+            } else {
+                cfg.kind.default_line_index()
+            };
             let body = match cfg.kind {
                 InfoLineKind::PlayerPos => format_floats(
-                    &cfg.format,
+                    fmt_to_use,
                     &[player.position.x, player.position.y, player.position.z],
                 ),
                 InfoLineKind::ChunkPos => {
@@ -183,10 +220,10 @@ impl InfoHudConfig {
                     let cx = wx.div_euclid(CHUNK_SIZE as i32) as f32;
                     let cy = wy.div_euclid(CHUNK_SIZE as i32) as f32;
                     let cz = wz.div_euclid(CHUNK_SIZE as i32) as f32;
-                    format_floats(&cfg.format, &[cx, cy, cz])
+                    format_floats(fmt_to_use, &[cx, cy, cz])
                 }
                 InfoLineKind::Speed => format_floats(
-                    &cfg.format,
+                    fmt_to_use,
                     &[
                         self.speed_xyz.x,
                         self.speed_xyz.y,
@@ -195,13 +232,13 @@ impl InfoHudConfig {
                     ],
                 ),
                 InfoLineKind::ViewAngle => format_floats(
-                    &cfg.format,
+                    fmt_to_use,
                     &[player.yaw.to_degrees(), player.pitch.to_degrees()],
                 ),
                 InfoLineKind::BlockViewed => match player.raycast_target_block(world, 6.0) {
                     Some((bx, by, bz)) => {
                         let kind_name = world.get_block(bx, by, bz).map(|b| b.kind.display_name()).filter(|s| !s.is_empty()).unwrap_or("BLOCK");
-                        let coords = format_floats(&cfg.format, &[bx as f32, by as f32, bz as f32]);
+                        let coords = format_floats(fmt_to_use, &[bx as f32, by as f32, bz as f32]);
                         format!("{kind_name} ({coords})")
                     }
                     None => "NONE".to_string(),
@@ -213,6 +250,8 @@ impl InfoHudConfig {
             } else {
                 format!("{}: ", cfg.label.trim())
             };
+            let mut line_cfg = cfg.clone();
+            line_cfg.line_index = idx_to_use;
             entries.push((cfg.clone(), format!("{prefix}{body}")));
         }
 

@@ -635,18 +635,25 @@ impl Renderer {
     }
 
     fn push_text_field_quads(tf: &GuiTextField, out: &mut Vec<GuiQuadInstance>, clip: Option<Rect>) {
-        let bg = if tf.focused {
+        let bg = if tf.has_error{
+            tf.invalid_bg_color
+        } else if tf.focused {
             tf.focused_bg_color
         } else {
             tf.bg_color
         };
+        let border_col = if tf.has_error {
+            tf.invalid_border_color
+        } else {
+            tf.border_color
+        };
         Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, tf.rect.h, bg, clip);
 
-        let bw = 1.5;
-        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, bw, tf.border_color, clip);
-        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw, tf.border_color, clip);
-        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, bw, tf.rect.h, tf.border_color, clip);
-        Self::push_clipped_rect(out, tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h, tf.border_color, clip);
+        let bw = if tf.has_error { 2.5 } else { 1.5 };
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, tf.rect.w, bw, border_col, clip);
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y + tf.rect.h - bw, tf.rect.w, bw, border_col, clip);
+        Self::push_clipped_rect(out, tf.rect.x, tf.rect.y, bw, tf.rect.h, border_col, clip);
+        Self::push_clipped_rect(out, tf.rect.x + tf.rect.w - bw, tf.rect.y, bw, tf.rect.h, border_col, clip);
 
         let scale = tf.text_scale.max(1.0);
         let pad_x = 8.0 * (scale * 0.5).max(0.5);
@@ -654,10 +661,12 @@ impl Renderer {
         let ty = tf.rect.y + (tf.rect.h - text_h) * 0.5;
         let inner = Rect::new(tf.rect.x + pad_x, tf.rect.y + 2.0, (tf.rect.w - pad_x * 2.0).max(0.0), (tf.rect.h - 4.0).max(0.0),);
 
-        if tf.text.is_empty() {
+        let borrowed_text = tf.text.borrow();
+        if borrowed_text.is_empty() {
             Self::push_text_in_bounds(&tf.placeholder, inner, inner.x, ty, scale, tf.placeholder_color, out, clip);
         } else {
-            Self::push_text_in_bounds(&tf.text, inner, inner.x, ty, scale, tf.text_color, out, clip);
+            let txt_col = if tf.has_error { [1.0, 0.2, 0.72, 1.0] } else { tf.text_color };
+            Self::push_text_in_bounds(&borrowed_text, inner, inner.x, ty, scale, txt_col, out, clip);
         }
 
         if tf.focused {
@@ -665,9 +674,9 @@ impl Renderer {
             if blink_on {
                 let pixel_w = scale.round().max(1.0);
                 let advance = 6.0 * pixel_w;
-                let caret_char = tf.cursor_pos.min(tf.text.chars().count());
+                let caret_char = tf.cursor_pos.min(borrowed_text.chars().count());
                 let caret_x = inner.x.round() + caret_char as f32 * advance;
-                let caret_w = (2.0 * (scale * 0.5).max(0.75)).max(1.5);
+                let caret_w = ((2.0 * (scale * 0.5).max(0.75)) as f32).max(1.5);
                 let caret_h = 7.0 * pixel_w + 2.0;
                 let caret_y = ty.round() - 1.0;
                 if caret_x >= inner.x && caret_x <= inner.x + inner.w {
@@ -753,7 +762,7 @@ impl Renderer {
             GuiElement::Slider(slider) => {
                 let s = slider.scale.max(1.0);
                 let txt_scale = 2.0 * s;
-                let small_scale = 1.5 * s;
+                let small_scale: f32 = 1.5 * s;
                 if !slider.label.is_empty() {
                     let lbl_rect = Rect::new(slider.track.x, slider.track.y - 22.0 * s, slider.track.w * 0.6, 18.0 * s);
                     Self::push_text_in_bounds(&slider.label, lbl_rect, lbl_rect.x, lbl_rect.y + 2.0 * s, txt_scale, slider.label_color, out, clip);
@@ -1358,7 +1367,7 @@ impl Renderer {
         let w = self.config.width as f32;
         let h = self.config.height as f32;
         let s = compute_gui_scale(w, h);
-        let text_scale = (1.4 * s).max(1.0);
+        let text_scale: f32 = (1.4 * s).max(1.0);
         let pixel_w = text_scale.round().max(1.0);
         let line_h = 7.0 * pixel_w + 5.0 * s;
         let margin_x = 12.0 * s;
